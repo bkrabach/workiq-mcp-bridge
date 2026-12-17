@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "workiq-mcp-bridge"
+version = "0.1.0"
+description = "Local loopback Streamable HTTP MCP bridge for @microsoft/workiq supporting MCP 2026-07-28 and legacy handshakes"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9,<4",
+    "click>=8.1,<9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+workiq-mcp-bridge = "workiq_mcp_bridge.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["workiq_mcp_bridge"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

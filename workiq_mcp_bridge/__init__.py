@@ -1,0 +1,51 @@
+"""Local loopback HTTP MCP bridge for @microsoft/workiq."""
+
+from workiq_mcp_bridge.bridge import (
+    DEFAULT_CACHE_SCOPE,
+    DEFAULT_TTL_MS,
+    DEFAULT_UPSTREAM_ARGS,
+    DEFAULT_UPSTREAM_COMMAND,
+    LEGACY_PROTOCOL_VERSIONS,
+    PROTOCOL_2026,
+    ROUTING_HEADER_MISMATCH_CODE,
+    SERVER_NAME,
+    SERVER_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    McpHttpBridge,
+    StdioMcpSupervisor,
+    UpstreamDisconnectedError,
+    UpstreamError,
+    UpstreamTimeoutError,
+    decode_mcp_header_value,
+)
+from workiq_mcp_bridge.server import (
+    create_app,
+    ensure_loopback_host,
+    generate_token_file,
+    load_token_file,
+    run_server,
+)
+
+__all__ = [
+    "DEFAULT_CACHE_SCOPE",
+    "DEFAULT_TTL_MS",
+    "DEFAULT_UPSTREAM_ARGS",
+    "DEFAULT_UPSTREAM_COMMAND",
+    "LEGACY_PROTOCOL_VERSIONS",
+    "McpHttpBridge",
+    "PROTOCOL_2026",
+    "ROUTING_HEADER_MISMATCH_CODE",
+    "SERVER_NAME",
+    "SERVER_VERSION",
+    "SUPPORTED_PROTOCOL_VERSIONS",
+    "StdioMcpSupervisor",
+    "UpstreamDisconnectedError",
+    "UpstreamError",
+    "UpstreamTimeoutError",
+    "create_app",
+    "decode_mcp_header_value",
+    "ensure_loopback_host",
+    "generate_token_file",
+    "load_token_file",
+    "run_server",
+]
