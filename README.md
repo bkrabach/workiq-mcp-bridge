@@ -40,3 +40,31 @@ pip install git+https://github.com/bkrabach/workiq-mcp-bridge
    ```bash
    workiq-mcp-bridge health --port 47910
    ```
+
+## Tool-Scoped Bearer Tokens
+
+A single `--token-file` continues to grant unrestricted access by default (or can be restricted with `--allow-tools read-only` or `--allow-tools fetch,retrieve`).
+
+For multiple callers with least-privilege scopes, pass `--tokens-file` (or set `WORKIQ_BRIDGE_TOKENS_FILE` / JSON `WORKIQ_BRIDGE_TOKENS`):
+
+```toml
+[tokens.admin]
+token_file = "admin-token"
+allow_tools = "*"
+
+[tokens.teams-reader]
+token_file = "reader-token"
+preset = "read-only"  # discover, fetch, fetch_blob, get_schema, list_agents, retrieve, search_paths
+
+[tokens.custom]
+token_env = "WORKIQ_CUSTOM_TOKEN"
+allow_tools = ["fetch", "retrieve"]
+```
+
+- `tools/list` filters visible tools to the caller's allowed set.
+- `tools/call` rejects disallowed tools with JSON-RPC `-32602` (`Permission denied`) and writes an audit log entry without forwarding to upstream.
+- Binding a non-loopback address (`--allow-non-loopback`) requires at least one configured bearer token and fails closed otherwise.
+
+## Upstream Schema-Drop Auto-Recovery
+
+If the supervised upstream drops its registered tool schema (e.g. returning `-32602 Unknown tool` for a previously known or core WorkIQ tool, or `tools/list` dropping to `0` tools after previously being ready), `StdioMcpSupervisor` performs a clean single-flight restart with bounded exponential backoff and a circuit breaker. `/health` exposes safe counters (`upstream_restarts`, `last_restart_reason`, `scoped_tokens_count`) without leaking secrets or local paths.

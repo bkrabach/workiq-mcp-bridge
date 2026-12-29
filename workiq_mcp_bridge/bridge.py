@@ -85,6 +85,38 @@ _HEALTH_LAST_ERROR_FIELDS: tuple[str, ...] = (
 )
 _NODE_ERROR_CODES: frozenset[str] = frozenset({"node_missing", "node_broken"})
 
+SCHEMA_DROP_UNKNOWN_TOOL_REASON = "schema_drop_unknown_tool"
+SCHEMA_DROP_EMPTY_TOOLS_REASON = "schema_drop_empty_tools"
+DEFAULT_RESTART_BACKOFF_BASE = 1.0
+DEFAULT_RESTART_BACKOFF_MAX = 60.0
+DEFAULT_RESTART_MAX_CONSECUTIVE = 5
+
+_CORE_WORKIQ_TOOLS: frozenset[str] = frozenset(
+    {
+        "discover",
+        "search_paths",
+        "get_schema",
+        "fetch",
+        "retrieve",
+        "call_function",
+        "fetch_blob",
+        "list_agents",
+        "create_entity",
+        "update_entity",
+        "delete_entity",
+        "do_action",
+    }
+)
+_UNKNOWN_TOOL_RE = re.compile(
+    r"(?:\bunknown\s+tool\b|\btool\b[^.\n]{0,80}\bnot\s+found\b|\bno\s+such\s+tool\b)",
+    re.IGNORECASE,
+)
+
+
+def is_unknown_tool_error(code: int, message: str) -> bool:
+    """Return True when a JSON-RPC error indicates an unregistered/unknown tool."""
+    return code == -32602 and bool(_UNKNOWN_TOOL_RE.search(message or ""))
+
 
 def _safe_lexists(path: str) -> bool:
     try:
@@ -277,6 +309,9 @@ class StdioMcpSupervisor:
         startup_timeout: float = 30.0,
         env: Mapping[str, str] | None = None,
         node_error_cooldown: float = 2.0,
+        restart_backoff_base: float = DEFAULT_RESTART_BACKOFF_BASE,
+        restart_backoff_max: float = DEFAULT_RESTART_BACKOFF_MAX,
+        restart_max_consecutive: int = DEFAULT_RESTART_MAX_CONSECUTIVE,
     ) -> None:
         self.command = command
         self.args = tuple(args)
@@ -284,6 +319,11 @@ class StdioMcpSupervisor:
         self.startup_timeout = float(startup_timeout)
         self._env = dict(env) if env is not None else None
         self._node_error_cooldown = max(0.0, float(node_error_cooldown))
+        self._restart_backoff_base = max(0.0, float(restart_backoff_base))
+        self._restart_backoff_max = max(
+            self._restart_backoff_base, float(restart_backoff_max)
+        )
+        self._restart_max_consecutive = max(0, int(restart_max_consecutive))
 
         self._lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
@@ -292,6 +332,7 @@ class StdioMcpSupervisor:
         self._next_id = 1
         self._initialized = False
         self._tools_cache: list[dict[str, Any]] | None = None
+        self._known_tool_names: set[str] = set()
         self._upstream_instructions: str | None = None
         self._closed = False
         self._is_workiq = is_workiq_upstream(command, args)
@@ -304,6 +345,11 @@ class StdioMcpSupervisor:
         self._last_node_error: NodeRuntimeError | None = None
         self._last_node_command_existed = False
         self._node_retry_after = 0.0
+        self._upstream_restarts = 0
+        self._last_restart_reason: str | None = None
+        self._consecutive_schema_restarts = 0
+        self._next_schema_restart_at = 0.0
+        self._restart_circuit_open = False
 
     @property
     def is_ready(self) -> bool:
@@ -321,6 +367,18 @@ class StdioMcpSupervisor:
     @property
     def instructions(self) -> str:
         return self._upstream_instructions or DEFAULT_WORKIQ_INSTRUCTIONS
+
+    @property
+    def upstream_restarts(self) -> int:
+        return self._upstream_restarts
+
+    @property
+    def last_restart_reason(self) -> str | None:
+        return self._last_restart_reason
+
+    @property
+    def restart_circuit_open(self) -> bool:
+        return self._restart_circuit_open
 
     def _stderr_tail(self, limit: int = 5) -> list[str]:
         if not self._stderr_lines:
@@ -396,6 +454,12 @@ class StdioMcpSupervisor:
             snapshot["node_fallback"] = True
         if self._node_version is not None:
             snapshot["node_version"] = self._node_version
+        if self._upstream_restarts > 0:
+            snapshot["upstream_restarts"] = self._upstream_restarts
+        if self._last_restart_reason is not None:
+            snapshot["last_restart_reason"] = self._last_restart_reason
+        if self._restart_circuit_open:
+            snapshot["restart_circuit_open"] = True
         if self._auth_required:
             snapshot["auth_required"] = True
         if self._last_error is not None:
@@ -405,6 +469,85 @@ class StdioMcpSupervisor:
                 if key in self._last_error
             }
         return snapshot
+
+    def _record_tools_cache_locked(self, tools: list[dict[str, Any]]) -> None:
+        tool_names = {
+            t["name"]
+            for t in tools
+            if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]
+        }
+        if tool_names:
+            self._known_tool_names.update(tool_names)
+            self._tools_cache = copy.deepcopy(tools)
+        elif self._known_tool_names:
+            # Previously exposed tools, now dropped to 0: avoid pinning an empty cache.
+            self._tools_cache = None
+        else:
+            self._tools_cache = []
+
+    def _record_schema_healthy_locked(self) -> None:
+        self._consecutive_schema_restarts = 0
+        self._next_schema_restart_at = 0.0
+        self._restart_circuit_open = False
+
+    def _is_schema_drop_tool_error(self, tool_name: str, exc: UpstreamError) -> bool:
+        if isinstance(
+            exc,
+            (UpstreamDisconnectedError, UpstreamTimeoutError, UpstreamAuthRequiredError),
+        ):
+            return False
+        if not is_unknown_tool_error(exc.code, exc.message):
+            return False
+        if tool_name in self._known_tool_names:
+            return True
+        return self._is_workiq and tool_name in _CORE_WORKIQ_TOOLS
+
+    async def _attempt_schema_recovery_locked(self, reason: str) -> bool:
+        """Perform a bounded, single-flight upstream restart on schema drop.
+
+        Must be called while holding ``self._lock`` so concurrent callers share
+        one restart without duplicating child processes.
+        """
+        if self._closed or self._restart_max_consecutive <= 0:
+            return False
+
+        now = time.monotonic()
+        if now < self._next_schema_restart_at:
+            remaining = self._next_schema_restart_at - now
+            logger.warning(
+                "Upstream schema drop (%s) detected during restart backoff/circuit cooldown "
+                "(%.2fs remaining, consecutive=%d); skipping restart",
+                reason,
+                remaining,
+                self._consecutive_schema_restarts,
+            )
+            return False
+
+        self._upstream_restarts += 1
+        self._last_restart_reason = reason
+        self._consecutive_schema_restarts += 1
+        if self._consecutive_schema_restarts >= self._restart_max_consecutive:
+            self._restart_circuit_open = True
+            delay = self._restart_backoff_max
+        else:
+            self._restart_circuit_open = False
+            delay = min(
+                self._restart_backoff_base * (2 ** (self._consecutive_schema_restarts - 1)),
+                self._restart_backoff_max,
+            )
+        self._next_schema_restart_at = now + delay
+
+        logger.warning(
+            "Upstream schema drop detected (%s); restarting upstream "
+            "(restart #%d, consecutive=%d/%d, next_backoff=%.2fs)",
+            reason,
+            self._upstream_restarts,
+            self._consecutive_schema_restarts,
+            self._restart_max_consecutive,
+            delay,
+        )
+        await self._spawn_and_handshake_locked()
+        return True
 
     async def start(self) -> None:
         """Eagerly start the upstream child process and warm the tool cache."""
@@ -426,30 +569,61 @@ class StdioMcpSupervisor:
                 tools = result.get("tools", [])
                 if not isinstance(tools, list):
                     raise UpstreamError(-32603, "Upstream tools/list returned invalid payload")
-                self._tools_cache = copy.deepcopy(tools)
-            return copy.deepcopy(self._tools_cache)
+                if not tools and self._known_tool_names:
+                    restarted = await self._attempt_schema_recovery_locked(
+                        SCHEMA_DROP_EMPTY_TOOLS_REASON
+                    )
+                    if restarted and self._tools_cache:
+                        self._record_schema_healthy_locked()
+                        return copy.deepcopy(self._tools_cache)
+                    self._tools_cache = None
+                    return []
+                self._record_tools_cache_locked(tools)
+                if tools:
+                    self._record_schema_healthy_locked()
+            return copy.deepcopy(self._tools_cache or [])
 
     async def call_tool(
         self,
         name: str,
         arguments: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Proxy ``tools/call`` to upstream without replaying on mid-call crash."""
+        """Proxy ``tools/call`` to upstream without replaying on mid-call crash.
+
+        If upstream replies with JSON-RPC ``-32602`` reporting an unknown tool for
+        a previously known (or core WorkIQ) tool, perform a bounded single-flight
+        restart and retry the call once.
+        """
         async with self._lock:
             await self._ensure_ready_locked()
             params: dict[str, Any] = {
                 "name": name,
                 "arguments": arguments if arguments is not None else {},
             }
-            result = await self._raw_request_locked(
-                "tools/call",
-                params,
-                timeout=self.request_timeout,
-            )
+            try:
+                result = await self._raw_request_locked(
+                    "tools/call",
+                    params,
+                    timeout=self.request_timeout,
+                )
+            except UpstreamError as exc:
+                if not self._is_schema_drop_tool_error(name, exc):
+                    raise
+                restarted = await self._attempt_schema_recovery_locked(
+                    SCHEMA_DROP_UNKNOWN_TOOL_REASON
+                )
+                if not restarted:
+                    raise
+                result = await self._raw_request_locked(
+                    "tools/call",
+                    params,
+                    timeout=self.request_timeout,
+                )
             if self._is_workiq:
                 auth_issue = detect_workiq_result_auth_issue(result)
                 if auth_issue is not None:
                     raise self._build_workiq_auth_error(auth_issue)
+            self._record_schema_healthy_locked()
             self._clear_error()
             return copy.deepcopy(result)
 
@@ -597,13 +771,13 @@ class StdioMcpSupervisor:
             tools = tools_result.get("tools", [])
             if not isinstance(tools, list):
                 raise UpstreamError(-32603, "Upstream tools/list returned invalid payload")
-            self._tools_cache = copy.deepcopy(tools)
+            self._record_tools_cache_locked(tools)
             if (
                 self._last_error is not None
                 and self._last_error.get("error_code") in _NODE_ERROR_CODES
             ):
                 self._last_error = None
-            logger.info("Upstream stdio MCP ready (%d tools)", len(self._tools_cache))
+            logger.info("Upstream stdio MCP ready (%d tools)", len(tools))
         except Exception:
             await self._disconnect_locked()
             raise
@@ -949,10 +1123,51 @@ class McpHttpBridge:
             headers=dict(extra_headers or {}),
         )
 
+    def _filter_tools(
+        self,
+        tools: list[dict[str, Any]],
+        allowed_tools: frozenset[str] | None,
+    ) -> list[dict[str, Any]]:
+        if allowed_tools is None:
+            return tools
+        return [
+            tool
+            for tool in tools
+            if isinstance(tool, dict)
+            and isinstance(tool.get("name"), str)
+            and tool["name"] in allowed_tools
+        ]
+
+    def _check_tool_call_scope(
+        self,
+        req_id: Any,
+        tool_name: str,
+        allowed_tools: frozenset[str] | None,
+        caller_name: str | None,
+        resp_headers: dict[str, str],
+    ) -> HttpRpcResult | None:
+        if allowed_tools is None or tool_name in allowed_tools:
+            return None
+        logger.warning(
+            "AUDIT denied tools/call: token=%s tool=%s reason=tool_not_in_scope",
+            caller_name or "unknown",
+            tool_name,
+        )
+        return self._error_response(
+            req_id,
+            -32602,
+            f"Permission denied: tool '{tool_name}' is not allowed for this token scope",
+            data={"reason": "tool_not_allowed", "tool": tool_name},
+            extra_headers=resp_headers,
+        )
+
     async def handle_request(
         self,
         body: Any,
         headers: Mapping[str, str],
+        *,
+        allowed_tools: frozenset[str] | None = None,
+        caller_name: str | None = None,
     ) -> HttpRpcResult:
         """Process a parsed JSON-RPC body and HTTP headers for ``POST /mcp``."""
         if not isinstance(body, dict):
@@ -1015,7 +1230,14 @@ class McpHttpBridge:
                 )
             if not has_id:
                 return HttpRpcResult(status=202, body=None, headers=resp_headers)
-            return await self._handle_modern_method(req_id, method, params_dict, resp_headers)
+            return await self._handle_modern_method(
+                req_id,
+                method,
+                params_dict,
+                resp_headers,
+                allowed_tools=allowed_tools,
+                caller_name=caller_name,
+            )
 
         # Legacy handshake mode (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05)
         legacy_headers: dict[str, str] = {}
@@ -1028,7 +1250,14 @@ class McpHttpBridge:
         if not has_id:
             return HttpRpcResult(status=202, body=None, headers=legacy_headers)
 
-        return await self._handle_legacy_method(req_id, method, params_dict, legacy_headers)
+        return await self._handle_legacy_method(
+            req_id,
+            method,
+            params_dict,
+            legacy_headers,
+            allowed_tools=allowed_tools,
+            caller_name=caller_name,
+        )
 
     def _validate_modern_routing_headers(
         self,
@@ -1063,12 +1292,63 @@ class McpHttpBridge:
                     )
         return None
 
+    async def _execute_tool_call(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        resp_headers: dict[str, str],
+        *,
+        allowed_tools: frozenset[str] | None,
+        caller_name: str | None,
+        modern: bool,
+    ) -> HttpRpcResult:
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            return self._error_response(
+                req_id,
+                -32602,
+                "Invalid params: tools/call requires string 'name'",
+                extra_headers=resp_headers,
+            )
+        arguments = params.get("arguments")
+        if arguments is not None and not isinstance(arguments, dict):
+            return self._error_response(
+                req_id,
+                -32602,
+                "Invalid params: 'arguments' must be a JSON object",
+                extra_headers=resp_headers,
+            )
+        denied = self._check_tool_call_scope(
+            req_id, tool_name, allowed_tools, caller_name, resp_headers
+        )
+        if denied is not None:
+            return denied
+        try:
+            upstream_result = await self.supervisor.call_tool(tool_name, arguments or {})
+        except UpstreamError as exc:
+            return self._error_response(
+                req_id, exc.code, exc.message, data=exc.data, extra_headers=resp_headers
+            )
+        if modern:
+            result = dict(upstream_result)
+            result["resultType"] = "complete"
+            return self._result_response(req_id, result, extra_headers=resp_headers)
+        clean_result = {
+            key: value
+            for key, value in upstream_result.items()
+            if key not in _MODERN_ONLY_RESULT_KEYS
+        }
+        return self._result_response(req_id, clean_result, extra_headers=resp_headers)
+
     async def _handle_modern_method(
         self,
         req_id: Any,
         method: str,
         params: dict[str, Any],
         resp_headers: dict[str, str],
+        *,
+        allowed_tools: frozenset[str] | None = None,
+        caller_name: str | None = None,
     ) -> HttpRpcResult:
         if method == "server/discover":
             result = {
@@ -1099,10 +1379,11 @@ class McpHttpBridge:
                 return self._error_response(
                     req_id, exc.code, exc.message, data=exc.data, extra_headers=resp_headers
                 )
+            scoped_tools = self._filter_tools(tools, allowed_tools)
             return self._result_response(
                 req_id,
                 {
-                    "tools": tools,
+                    "tools": scoped_tools,
                     "resultType": "complete",
                     "ttlMs": self.ttl_ms,
                     "cacheScope": self.cache_scope,
@@ -1111,31 +1392,14 @@ class McpHttpBridge:
             )
 
         if method == "tools/call":
-            tool_name = params.get("name")
-            if not isinstance(tool_name, str) or not tool_name:
-                return self._error_response(
-                    req_id,
-                    -32602,
-                    "Invalid params: tools/call requires string 'name'",
-                    extra_headers=resp_headers,
-                )
-            arguments = params.get("arguments")
-            if arguments is not None and not isinstance(arguments, dict):
-                return self._error_response(
-                    req_id,
-                    -32602,
-                    "Invalid params: 'arguments' must be a JSON object",
-                    extra_headers=resp_headers,
-                )
-            try:
-                upstream_result = await self.supervisor.call_tool(tool_name, arguments or {})
-            except UpstreamError as exc:
-                return self._error_response(
-                    req_id, exc.code, exc.message, data=exc.data, extra_headers=resp_headers
-                )
-            result = dict(upstream_result)
-            result["resultType"] = "complete"
-            return self._result_response(req_id, result, extra_headers=resp_headers)
+            return await self._execute_tool_call(
+                req_id,
+                params,
+                resp_headers,
+                allowed_tools=allowed_tools,
+                caller_name=caller_name,
+                modern=True,
+            )
 
         return self._error_response(
             req_id,
@@ -1150,6 +1414,9 @@ class McpHttpBridge:
         method: str,
         params: dict[str, Any],
         resp_headers: dict[str, str],
+        *,
+        allowed_tools: frozenset[str] | None = None,
+        caller_name: str | None = None,
     ) -> HttpRpcResult:
         if method == "initialize":
             requested = params.get("protocolVersion")
@@ -1182,37 +1449,18 @@ class McpHttpBridge:
                 return self._error_response(
                     req_id, exc.code, exc.message, data=exc.data, extra_headers=resp_headers
                 )
-            return self._result_response(req_id, {"tools": tools}, extra_headers=resp_headers)
+            scoped_tools = self._filter_tools(tools, allowed_tools)
+            return self._result_response(req_id, {"tools": scoped_tools}, extra_headers=resp_headers)
 
         if method == "tools/call":
-            tool_name = params.get("name")
-            if not isinstance(tool_name, str) or not tool_name:
-                return self._error_response(
-                    req_id,
-                    -32602,
-                    "Invalid params: tools/call requires string 'name'",
-                    extra_headers=resp_headers,
-                )
-            arguments = params.get("arguments")
-            if arguments is not None and not isinstance(arguments, dict):
-                return self._error_response(
-                    req_id,
-                    -32602,
-                    "Invalid params: 'arguments' must be a JSON object",
-                    extra_headers=resp_headers,
-                )
-            try:
-                upstream_result = await self.supervisor.call_tool(tool_name, arguments or {})
-            except UpstreamError as exc:
-                return self._error_response(
-                    req_id, exc.code, exc.message, data=exc.data, extra_headers=resp_headers
-                )
-            clean_result = {
-                key: value
-                for key, value in upstream_result.items()
-                if key not in _MODERN_ONLY_RESULT_KEYS
-            }
-            return self._result_response(req_id, clean_result, extra_headers=resp_headers)
+            return await self._execute_tool_call(
+                req_id,
+                params,
+                resp_headers,
+                allowed_tools=allowed_tools,
+                caller_name=caller_name,
+                modern=False,
+            )
 
         return self._error_response(
             req_id,

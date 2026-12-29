@@ -19,7 +19,9 @@ from workiq_mcp_bridge.bridge import (
 from workiq_mcp_bridge.server import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    TOKENS_ENV_VAR,
     generate_token_file,
+    load_tokens_from_env,
     run_server,
 )
 
@@ -47,10 +49,21 @@ def main() -> None:
 @click.option("--port", default=DEFAULT_PORT, type=int, show_default=True, help="TCP port to bind.")
 @click.option(
     "--token-file",
-    default=str(DEFAULT_TOKEN_FILE),
+    default=None,
     type=click.Path(path_type=Path),
-    show_default=True,
-    help="Path to 0600 bearer token file.",
+    help=f"Path to 0600 bearer token file (defaults to {DEFAULT_TOKEN_FILE} when --tokens-file/{TOKENS_ENV_VAR} is unset).",
+)
+@click.option(
+    "--tokens-file",
+    envvar="WORKIQ_BRIDGE_TOKENS_FILE",
+    default=None,
+    type=click.Path(path_type=Path),
+    help="Path to TOML or JSON config file defining named/scoped bearer tokens.",
+)
+@click.option(
+    "--allow-tools",
+    default=None,
+    help="Optional tool allowlist or preset (e.g. 'read-only', 'fetch,retrieve', or '*') for --token-file.",
 )
 @click.option(
     "--command",
@@ -75,7 +88,7 @@ def main() -> None:
     "--allow-non-loopback",
     is_flag=True,
     default=False,
-    help="Explicitly allow binding a non-loopback address.",
+    help="Explicitly allow binding a non-loopback address (requires bearer authentication).",
 )
 @click.option(
     "--no-warm-start",
@@ -86,7 +99,9 @@ def main() -> None:
 def serve(
     host: str,
     port: int,
-    token_file: Path,
+    token_file: Path | None,
+    tokens_file: Path | None,
+    allow_tools: str | None,
     command: str,
     args: tuple[str, ...],
     timeout: float,
@@ -101,17 +116,24 @@ def serve(
     )
     resolved_args = args if args else DEFAULT_UPSTREAM_ARGS
     try:
+        env_tokens = load_tokens_from_env()
+        effective_token_file = token_file
+        if effective_token_file is None and tokens_file is None and not env_tokens:
+            effective_token_file = DEFAULT_TOKEN_FILE
         run_server(
             host=host,
             port=port,
-            token_file=token_file,
+            token_file=effective_token_file,
+            tokens_file=tokens_file,
+            tokens=env_tokens or None,
+            allow_tools=allow_tools,
             command=command,
             args=resolved_args,
             timeout=timeout,
             allow_non_loopback=allow_non_loopback,
             warm_start=not no_warm_start,
         )
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, TypeError, FileNotFoundError) as exc:
         raise click.ClickException(str(exc)) from exc
 
 
