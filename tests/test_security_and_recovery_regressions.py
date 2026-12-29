@@ -153,8 +153,23 @@ SCOPED_ERRORS_UPSTREAM_SCRIPT = textwrap.dedent(
                 sys.stderr.write("SENSITIVE_CRASH_DIAGNOSTIC_LINE\\n")
                 sys.stderr.flush()
                 sys.exit(1)
+            elif mode == "auth_crash":
+                sys.stderr.write(
+                    "AADSTS50076 token cache /Users/alice/.workiq/cache.bin "
+                    "--account private-acct@contoso.com CRASH_AUTH_SECRET\\n"
+                )
+                sys.stderr.flush()
+                sys.exit(1)
             elif mode == "timeout":
                 sys.stderr.write("WAITING_ON_PRIVATE_PROFILE\\n")
+                sys.stderr.flush()
+                time.sleep(5)
+                continue
+            elif mode == "auth_timeout":
+                sys.stderr.write(
+                    "Error 530084 waiting on /Users/alice/private/sso.db "
+                    "--account private-acct@contoso.com TIMEOUT_AUTH_SECRET\\n"
+                )
                 sys.stderr.flush()
                 time.sleep(5)
                 continue
@@ -409,6 +424,68 @@ async def test_intentionally_removed_tool_does_not_restart_infinitely(tmp_path: 
         ).json()
         assert r2["error"]["code"] == -32602
         assert supervisor.upstream_restarts == 1
+
+
+async def test_partial_schema_loss_during_ttl_refresh_still_triggers_recovery(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "workiq.js"
+    state_file = tmp_path / "state.json"
+    script.write_text(SCHEMA_DROP_UPSTREAM_SCRIPT, encoding="utf-8")
+    state_file.write_text(json.dumps({}), encoding="utf-8")
+
+    supervisor = StdioMcpSupervisor(
+        command=sys.executable,
+        args=(str(script), str(state_file)),
+        request_timeout=10.0,
+        startup_timeout=10.0,
+        tools_cache_ttl=0.05,
+        restart_backoff_base=0.05,
+        restart_backoff_max=1.0,
+        restart_max_consecutive=3,
+    )
+    app = create_app(supervisor, auth_token=FULL_TOKEN, warm_start=True)
+    headers = _bearer(FULL_TOKEN, {"MCP-Protocol-Version": PROTOCOL_2026})
+
+    async with TestClient(TestServer(app)) as client:
+        # Spawn #1 partially drops 'fetch' (while still advertising 'discover' & 'create_entity').
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state["drop_unknown_fetch_on_spawn"] = 1
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+
+        # Ordinary TTL tools/list refresh observes the partial list without 'fetch',
+        # but must preserve the prior _known_tool_names baseline.
+        await asyncio.sleep(0.07)
+        listed = await (
+            await client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                headers=headers,
+            )
+        ).json()
+        assert [t["name"] for t in listed["result"]["tools"]] == ["discover", "create_entity"]
+        assert supervisor.upstream_restarts == 0
+
+        # Subsequent tools/call('fetch') gets Unknown tool: 'fetch' and still triggers
+        # single-flight recovery because 'fetch' was preserved in _known_tool_names.
+        recovered = await (
+            await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "fetch", "arguments": {}},
+                },
+                headers=headers,
+            )
+        ).json()
+        assert "result" in recovered
+        payload = json.loads(recovered["result"]["content"][0]["text"])
+        assert payload["tool"] == "fetch"
+        assert payload["spawn_index"] == 2
+        assert supervisor.upstream_restarts == 1
+        assert supervisor.last_restart_reason == SCHEMA_DROP_UNKNOWN_TOOL_REASON
 
 
 async def test_failed_recovery_handshake_enforces_cooldown_across_concurrent_callers(
@@ -720,6 +797,9 @@ async def test_scoped_caller_omits_stderr_tail_and_account_remedy_details(
             )
         ).json()
         assert r_scoped["error"]["code"] == AUTH_REQUIRED_CODE
+        assert r_scoped["error"]["message"] == "WorkIQ re-authentication required."
+        assert r_scoped["error"]["data"] == {"auth_required": True}
+        assert "detail" not in r_scoped["error"]["data"]
         assert "stderr_tail" not in r_scoped["error"]["data"]
         assert "remedy" not in r_scoped["error"]["data"]
         assert "private-acct@contoso.com" not in json.dumps(r_scoped)
@@ -760,6 +840,76 @@ async def test_scoped_caller_omits_stderr_tail_and_account_remedy_details(
         assert "WAITING_ON_PRIVATE_PROFILE" not in json.dumps(r_timeout)
         assert "remedy" not in (r_timeout["error"].get("data") or {})
         assert "stderr_tail" not in (r_timeout["error"].get("data") or {})
+
+        # 4. Auth crash (AADSTS + local path + --account): scoped gets fixed message & no detail.
+        r_auth_crash_scoped = await (
+            await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "fetch", "arguments": {"mode": "auth_crash"}},
+                },
+                headers=ro_headers,
+            )
+        ).json()
+        assert r_auth_crash_scoped["error"]["code"] == AUTH_REQUIRED_CODE
+        assert r_auth_crash_scoped["error"]["message"] == "WorkIQ re-authentication required."
+        assert r_auth_crash_scoped["error"]["data"] == {"auth_required": True}
+        crash_blob = json.dumps(r_auth_crash_scoped)
+        for forbidden in (
+            "AADSTS50076",
+            "/Users/alice",
+            "private-acct@contoso.com",
+            "--account",
+            "CRASH_AUTH_SECRET",
+        ):
+            assert forbidden not in crash_blob
+
+        # 5. Auth timeout (530084 + local path + --account): scoped gets fixed message & no detail.
+        r_auth_timeout_scoped = await (
+            await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "fetch", "arguments": {"mode": "auth_timeout"}},
+                },
+                headers=ro_headers,
+            )
+        ).json()
+        assert r_auth_timeout_scoped["error"]["code"] == AUTH_REQUIRED_CODE
+        assert r_auth_timeout_scoped["error"]["message"] == "WorkIQ re-authentication required."
+        assert r_auth_timeout_scoped["error"]["data"] == {"auth_required": True}
+        timeout_blob = json.dumps(r_auth_timeout_scoped)
+        for forbidden in (
+            "530084",
+            "/Users/alice",
+            "private-acct@contoso.com",
+            "--account",
+            "TIMEOUT_AUTH_SECRET",
+        ):
+            assert forbidden not in timeout_blob
+
+        # Unscoped caller still receives full diagnostic detail/remedy/stderr_tail on auth crash.
+        r_auth_crash_full = await (
+            await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "fetch", "arguments": {"mode": "auth_crash"}},
+                },
+                headers=full_headers,
+            )
+        ).json()
+        assert r_auth_crash_full["error"]["code"] == AUTH_REQUIRED_CODE
+        assert "AADSTS50076" in r_auth_crash_full["error"]["data"]["detail"]
+        assert "private-acct@contoso.com" in r_auth_crash_full["error"]["data"]["remedy"]
+        assert "stderr_tail" in r_auth_crash_full["error"]["data"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file mode enforcement")

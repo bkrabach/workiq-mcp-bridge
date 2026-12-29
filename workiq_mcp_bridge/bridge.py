@@ -26,7 +26,7 @@ from workiq_mcp_bridge.tokens import (
 logger = logging.getLogger("workiq_mcp_bridge")
 
 SERVER_NAME = "workiq-mcp-bridge"
-SERVER_VERSION = "0.2.2"
+SERVER_VERSION = "0.2.3"
 UPSTREAM_TERMINATE_TIMEOUT = 1.0
 
 PROTOCOL_2026 = "2026-07-28"
@@ -500,16 +500,26 @@ class StdioMcpSupervisor:
             }
         return snapshot
 
-    def _record_tools_cache_locked(self, tools: list[dict[str, Any]]) -> None:
+    def _record_tools_cache_locked(
+        self,
+        tools: list[dict[str, Any]],
+        *,
+        authoritative: bool = False,
+    ) -> None:
         tool_names = {
             t["name"]
             for t in tools
             if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]
         }
         if tool_names:
-            # Replace known names with the fresh non-empty list so tools intentionally
-            # removed upstream do not trigger infinite restarts.
-            self._known_tool_names = set(tool_names)
+            if authoritative:
+                # Fresh post-handshake baseline: replace known names so tools
+                # intentionally removed upstream do not trigger infinite restarts.
+                self._known_tool_names = set(tool_names)
+            else:
+                # Ordinary TTL refresh / probe: preserve prior known tools so partial
+                # schema loss does not erase the baseline before recovery triggers.
+                self._known_tool_names.update(tool_names)
             self._tools_cache = copy.deepcopy(tools)
             self._tools_cache_fetched_at = time.monotonic()
         elif self._known_tool_names:
@@ -942,7 +952,7 @@ class StdioMcpSupervisor:
             tools = tools_result.get("tools", [])
             if not isinstance(tools, list):
                 raise UpstreamError(-32603, "Upstream tools/list returned invalid payload")
-            self._record_tools_cache_locked(tools)
+            self._record_tools_cache_locked(tools, authoritative=True)
             if (
                 self._last_error is not None
                 and self._last_error.get("error_code") in _NODE_ERROR_CODES
@@ -1363,15 +1373,12 @@ class McpHttpBridge:
                 )
             ):
                 clean_data.pop("remedy", None)
+            if isinstance(exc, UpstreamAuthRequiredError):
+                clean_data.pop("detail", None)
             data = clean_data or None
 
         if isinstance(exc, UpstreamAuthRequiredError):
-            detail = exc.data.get("detail") if isinstance(exc.data, dict) else None
-            message = (
-                f"WorkIQ re-authentication required: {detail}"
-                if isinstance(detail, str) and detail
-                else "WorkIQ re-authentication required."
-            )
+            message = "WorkIQ re-authentication required."
         elif isinstance(exc, UpstreamTimeoutError) and isinstance(exc.data, dict):
             remedy_raw = exc.data.get("remedy")
             if isinstance(remedy_raw, str) and remedy_raw and remedy_raw in message:
