@@ -19,7 +19,7 @@ from typing import Any
 logger = logging.getLogger("workiq_mcp_bridge")
 
 SERVER_NAME = "workiq-mcp-bridge"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 
 PROTOCOL_2026 = "2026-07-28"
 LEGACY_PROTOCOL_VERSIONS: tuple[str, ...] = (

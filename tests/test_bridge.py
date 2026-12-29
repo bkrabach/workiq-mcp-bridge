@@ -268,7 +268,7 @@ async def test_modern_2026_07_28_discover_list_call(bridge_env) -> None:
     assert discover_result["instructions"]
     assert discover_result["_meta"][META_SERVER_INFO] == {
         "name": "workiq-mcp-bridge",
-        "version": "0.1.0",
+        "version": "0.2.0",
     }
 
     # 2. tools/list via _meta protocolVersion (even without MCP-Protocol-Version header)
