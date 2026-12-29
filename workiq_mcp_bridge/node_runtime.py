@@ -1,7 +1,8 @@
 """Trusted Node.js runtime discovery and fallback resolution (stdlib-only).
 
 Shared runtime contract for background services:
-- Requires Node.js >= 22 (Node 20 is EOL) matching strict ``^v(\\d+)\\.(\\d+)\\.(\\d+)$``.
+- Requires Node.js >= 22 (Node 20 is EOL) matching strict ASCII
+  ``^v(?:0|[1-9][0-9]{0,8})\\.(?:0|[1-9][0-9]{0,8})\\.(?:0|[1-9][0-9]{0,8})$``.
 - Enforces a pre-execution trust predicate before spawning any probe subprocess.
 - Service profile (``allow_path=False``) scans trusted fixed OS/package-manager roots only.
 - Triggers fallback ONLY when the configured command is an explicit path to ``node`` or
@@ -12,7 +13,9 @@ Shared runtime contract for background services:
 from __future__ import annotations
 
 import json
+import ntpath
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -31,7 +34,10 @@ except ImportError:  # pragma: no cover - Windows
 MIN_NODE_MAJOR = 22
 DEFAULT_PROBE_TIMEOUT_SECONDS = 5.0
 
-_NODE_VERSION_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+_NODE_VERSION_RE = re.compile(
+    r"\Av(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z",
+    re.ASCII,
+)
 _PROBE_SCRIPT = "JSON.stringify({v:process.version,e:process.execPath})"
 
 NodeSource = Literal["passthrough", "configured", "host_fallback"]
@@ -68,11 +74,16 @@ class NodeSelection:
 
 
 def parse_node_version(raw: str) -> tuple[int, int, int] | None:
-    """Parse strict ``vMAJOR.MINOR.PATCH`` Node version strings."""
-    match = _NODE_VERSION_RE.match(raw.strip())
+    """Parse strict ASCII ``vMAJOR.MINOR.PATCH`` Node version strings."""
+    if not isinstance(raw, str):
+        return None
+    match = _NODE_VERSION_RE.fullmatch(raw)
     if not match:
         return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    try:
+        return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
 
 
 def format_node_version(version: tuple[int, int, int]) -> str:
@@ -80,12 +91,22 @@ def format_node_version(version: tuple[int, int, int]) -> str:
     return f"{version[0]}.{version[1]}.{version[2]}"
 
 
-def is_explicit_node_path(command: str) -> bool:
-    """Return True iff ``command`` is an explicit path ending in ``node`` or ``node.exe``."""
-    if not command or "\x00" in command or ("/" not in command and "\\" not in command):
+def is_explicit_node_path(command: str, *, platform: str | None = None) -> bool:
+    """Return True iff ``command`` is an explicit path to a platform Node executable."""
+    if not command or "\x00" in command:
         return False
-    basename = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return basename in ("node", "node.exe")
+    target_platform = platform or sys.platform
+    if target_platform == "win32":
+        if "/" not in command and "\\" not in command:
+            return False
+        basename = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        return basename in ("node", "node.exe")
+    if "/" not in command:
+        return False
+    basename = command.rsplit("/", 1)[-1]
+    if target_platform == "darwin":
+        return basename.lower() == "node"
+    return basename == "node"
 
 
 def _env_get_ci(env: Mapping[str, str], name: str) -> str | None:
@@ -176,7 +197,12 @@ def _posix_forbidden_roots(
     for raw in raw_dirs:
         if not raw or not raw.startswith("/"):
             continue
-        for candidate in (os.path.normpath(raw), _safe_realpath(raw, realpath_fn)):
+        real = _safe_realpath(raw, realpath_fn)
+        candidates = (
+            posixpath.normpath(raw),
+            posixpath.normpath(real) if real and real.startswith("/") else None,
+        )
+        for candidate in candidates:
             if candidate and candidate.startswith("/") and candidate != "/" and candidate not in seen:
                 seen.add(candidate)
                 roots.append(PurePosixPath(candidate))
@@ -194,9 +220,14 @@ def _windows_forbidden_roots(
     else:
         raw_dirs.extend(v for k in ("TEMP", "TMP", "TMPDIR") if (v := _env_get_ci(env, k)))
         if local_app := _env_get_ci(env, "LOCALAPPDATA"):
-            raw_dirs.append(str(PureWindowsPath(local_app) / "Temp"))
+            raw_dirs.append(ntpath.normpath(str(PureWindowsPath(local_app) / "Temp")))
         if user_prof := _env_get_ci(env, "USERPROFILE"):
-            raw_dirs.append(str(PureWindowsPath(user_prof) / "AppData" / "Local" / "Temp"))
+            raw_dirs.append(
+                ntpath.normpath(str(PureWindowsPath(user_prof) / "AppData" / "Local" / "Temp"))
+            )
+        for sys_var in ("SystemRoot", "WINDIR"):
+            if sys_root := _env_get_ci(env, sys_var):
+                raw_dirs.append(ntpath.normpath(str(PureWindowsPath(sys_root) / "Temp")))
         if sys.platform == "win32":
             try:
                 raw_dirs.append(tempfile.gettempdir())
@@ -209,7 +240,7 @@ def _windows_forbidden_roots(
     roots: list[PureWindowsPath] = []
     seen: set[str] = set()
     for raw in raw_dirs:
-        wp = PureWindowsPath(raw)
+        wp = PureWindowsPath(ntpath.normpath(raw))
         if wp.is_absolute() and len(wp.parts) > 1 and str(wp).lower() not in seen:
             seen.add(str(wp).lower())
             roots.append(wp)
@@ -261,7 +292,48 @@ def _check_posix_chain(
         current = current.parent
 
 
-def _is_trusted_windows_path(
+def _check_posix_ancestors(
+    start_dir: PurePosixPath,
+    *,
+    allowed_uids: frozenset[int],
+    allowed_gids: frozenset[int],
+    stat_fn: Callable[[os.PathLike[str] | str], os.stat_result],
+    lstat_fn: Callable[[os.PathLike[str] | str], os.stat_result],
+) -> bool:
+    """Verify every ancestor directory of a given path (including symlinked dirs)."""
+    current = start_dir
+    while True:
+        try:
+            lst = lstat_fn(str(current))
+        except OSError:
+            return False
+        if stat.S_ISLNK(lst.st_mode):
+            if lst.st_uid not in allowed_uids:
+                return False
+            try:
+                st = stat_fn(str(current))
+            except OSError:
+                return False
+            if not _is_posix_mode_trusted(
+                st,
+                expect_file=False,
+                allowed_uids=allowed_uids,
+                allowed_gids=allowed_gids,
+            ):
+                return False
+        elif not _is_posix_mode_trusted(
+            lst,
+            expect_file=False,
+            allowed_uids=allowed_uids,
+            allowed_gids=allowed_gids,
+        ):
+            return False
+        if current.parent == current:
+            return True
+        current = current.parent
+
+
+def _resolve_trusted_windows_path(
     raw_str: str,
     *,
     env: Mapping[str, str],
@@ -270,40 +342,57 @@ def _is_trusted_windows_path(
     stat_fn: Callable[[os.PathLike[str] | str], os.stat_result],
     realpath_fn: Callable[[str], str],
     access_fn: Callable[[os.PathLike[str] | str, int], bool],
-) -> bool:
-    raw_win = PureWindowsPath(raw_str)
-    if not raw_win.is_absolute() or raw_win.drive.startswith("\\\\") or raw_str.startswith(("\\\\", "//")):
-        return False
+) -> str | None:
+    if raw_str.startswith(("\\\\", "//")) or ".." in PureWindowsPath(raw_str).parts:
+        return None
+    raw_norm = ntpath.normpath(raw_str)
+    raw_win = PureWindowsPath(raw_norm)
+    if not raw_win.is_absolute() or not raw_win.drive or raw_win.drive.startswith("\\\\"):
+        return None
 
-    resolved_str = _safe_realpath(raw_str, realpath_fn)
-    if not resolved_str:
-        return False
-    resolved_win = PureWindowsPath(resolved_str)
-    if not resolved_win.is_absolute() or resolved_win.drive.startswith("\\\\"):
-        return False
+    resolved_str = _safe_realpath(raw_norm, realpath_fn)
+    if not resolved_str or resolved_str.startswith(("\\\\", "//")):
+        return None
+    resolved_norm = ntpath.normpath(resolved_str)
+    resolved_win = PureWindowsPath(resolved_norm)
+    if (
+        not resolved_win.is_absolute()
+        or not resolved_win.drive
+        or resolved_win.drive.startswith("\\\\")
+    ):
+        return None
 
     forbidden = _windows_forbidden_roots(env, cwd, temp_dirs)
     if _any_within((raw_win, resolved_win), forbidden, case_insensitive=True):
-        return False
+        return None
 
     allowed_roots = [
         wp
-        for var in ("ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "USERPROFILE")
+        for var in ("ProgramFiles", "ProgramFiles(x86)", "USERPROFILE")
         if (val := _env_get_ci(env, var))
-        and (wp := PureWindowsPath(val)).is_absolute()
+        and not val.startswith(("\\\\", "//"))
+        and (wp := PureWindowsPath(ntpath.normpath(val))).is_absolute()
+        and bool(wp.drive)
         and not wp.drive.startswith("\\\\")
     ]
-    if not allowed_roots or not _any_within((resolved_win,), allowed_roots, case_insensitive=True):
-        return False
+    if not allowed_roots:
+        return None
+    if not (
+        _any_within((raw_win,), allowed_roots, case_insensitive=True)
+        and _any_within((resolved_win,), allowed_roots, case_insensitive=True)
+    ):
+        return None
 
     try:
-        st = stat_fn(resolved_str)
+        st = stat_fn(resolved_norm)
     except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode) and access_fn(resolved_str, os.X_OK)
+        return None
+    if not (stat.S_ISREG(st.st_mode) and access_fn(resolved_norm, os.X_OK)):
+        return None
+    return resolved_norm
 
 
-def _is_trusted_posix_path(
+def _resolve_trusted_posix_path(
     raw_str: str,
     *,
     platform: str,
@@ -316,19 +405,24 @@ def _is_trusted_posix_path(
     lstat_fn: Callable[[os.PathLike[str] | str], os.stat_result],
     realpath_fn: Callable[[str], str],
     access_fn: Callable[[os.PathLike[str] | str, int], bool],
-) -> bool:
-    if not raw_str.startswith("/"):
-        return False
-    raw_norm = os.path.normpath(raw_str)
+) -> str | None:
+    if not raw_str.startswith("/") or ".." in PurePosixPath(raw_str).parts:
+        return None
+    raw_norm = posixpath.normpath(raw_str)
+    if not raw_norm.startswith("/"):
+        return None
     resolved_str = _safe_realpath(raw_str, realpath_fn)
     if not resolved_str or not resolved_str.startswith("/"):
-        return False
+        return None
+    resolved_norm = posixpath.normpath(resolved_str)
+    if not resolved_norm.startswith("/"):
+        return None
 
     raw_posix = PurePosixPath(raw_norm)
-    resolved_posix = PurePosixPath(os.path.normpath(resolved_str))
+    resolved_posix = PurePosixPath(resolved_norm)
     forbidden = _posix_forbidden_roots(env, cwd, temp_dirs, realpath_fn)
     if _any_within((raw_posix, resolved_posix), forbidden, case_insensitive=(platform == "darwin")):
-        return False
+        return None
 
     current_euid = euid if euid is not None else (os.geteuid() if hasattr(os, "geteuid") else 0)
     allowed_uids = frozenset({0, current_euid})
@@ -338,21 +432,32 @@ def _is_trusted_posix_path(
         else _default_allowed_group_write_gids()
     )
 
+    # Always verify the given entry AND every ancestor of the original given path
+    # (catches symlinked directories inside world-writable/untrusted ancestors even
+    # when the final component is a regular file).
     try:
         lst = lstat_fn(raw_norm)
     except OSError:
-        return False
-    if stat.S_ISLNK(lst.st_mode) and (
-        lst.st_uid not in allowed_uids
-        or not _check_posix_chain(
-            raw_posix.parent,
-            expect_file=False,
-            allowed_uids=allowed_uids,
-            allowed_gids=allowed_gids,
-            stat_fn=stat_fn,
-        )
+        return None
+    if stat.S_ISLNK(lst.st_mode):
+        if lst.st_uid not in allowed_uids:
+            return None
+    elif not _is_posix_mode_trusted(
+        lst,
+        expect_file=True,
+        allowed_uids=allowed_uids,
+        allowed_gids=allowed_gids,
     ):
-        return False
+        return None
+
+    if not _check_posix_ancestors(
+        raw_posix.parent,
+        allowed_uids=allowed_uids,
+        allowed_gids=allowed_gids,
+        stat_fn=stat_fn,
+        lstat_fn=lstat_fn,
+    ):
+        return None
 
     if not _check_posix_chain(
         resolved_posix,
@@ -361,8 +466,61 @@ def _is_trusted_posix_path(
         allowed_gids=allowed_gids,
         stat_fn=stat_fn,
     ):
-        return False
-    return access_fn(str(resolved_posix), os.X_OK)
+        return None
+    if not access_fn(resolved_norm, os.X_OK):
+        return None
+    return resolved_norm
+
+
+def _resolve_trusted_node_path(
+    path: str | os.PathLike[str],
+    *,
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    temp_dirs: Sequence[str | os.PathLike[str]] | None = None,
+    euid: int | None = None,
+    allowed_group_write_gids: Collection[int] | None = None,
+    stat_fn: Callable[[os.PathLike[str] | str], os.stat_result] | None = None,
+    lstat_fn: Callable[[os.PathLike[str] | str], os.stat_result] | None = None,
+    realpath_fn: Callable[[str], str] | None = None,
+    access_fn: Callable[[os.PathLike[str] | str, int], bool] | None = None,
+) -> str | None:
+    """Validate trust and return the single resolved executable path, or None."""
+    raw_str = os.fspath(path)
+    if not raw_str or "\x00" in raw_str:
+        return None
+
+    target_platform = platform or sys.platform
+    env_map = env if env is not None else os.environ
+    resolved_stat = stat_fn or os.stat
+    resolved_lstat = lstat_fn or os.lstat
+    resolved_realpath = realpath_fn or os.path.realpath
+    resolved_access = access_fn or os.access
+
+    if target_platform == "win32":
+        return _resolve_trusted_windows_path(
+            raw_str,
+            env=env_map,
+            cwd=cwd,
+            temp_dirs=temp_dirs,
+            stat_fn=resolved_stat,
+            realpath_fn=resolved_realpath,
+            access_fn=resolved_access,
+        )
+    return _resolve_trusted_posix_path(
+        raw_str,
+        platform=target_platform,
+        env=env_map,
+        cwd=cwd,
+        temp_dirs=temp_dirs,
+        euid=euid,
+        allowed_group_write_gids=allowed_group_write_gids,
+        stat_fn=resolved_stat,
+        lstat_fn=resolved_lstat,
+        realpath_fn=resolved_realpath,
+        access_fn=resolved_access,
+    )
 
 
 def is_trusted_node_path(
@@ -374,47 +532,34 @@ def is_trusted_node_path(
     temp_dirs: Sequence[str | os.PathLike[str]] | None = None,
     euid: int | None = None,
     allowed_group_write_gids: Collection[int] | None = None,
-    stat_fn: Callable[[os.PathLike[str] | str], os.stat_result] = os.stat,
-    lstat_fn: Callable[[os.PathLike[str] | str], os.stat_result] = os.lstat,
-    realpath_fn: Callable[[str], str] = os.path.realpath,
-    access_fn: Callable[[os.PathLike[str] | str, int], bool] = os.access,
+    stat_fn: Callable[[os.PathLike[str] | str], os.stat_result] | None = None,
+    lstat_fn: Callable[[os.PathLike[str] | str], os.stat_result] | None = None,
+    realpath_fn: Callable[[str], str] | None = None,
+    access_fn: Callable[[os.PathLike[str] | str, int], bool] | None = None,
 ) -> bool:
     """Pre-execution trust predicate for candidate Node.js executables."""
-    raw_str = os.fspath(path)
-    if not raw_str or "\x00" in raw_str:
-        return False
-
-    target_platform = platform or sys.platform
-    env_map = env if env is not None else os.environ
-    if target_platform == "win32":
-        return _is_trusted_windows_path(
-            raw_str,
-            env=env_map,
+    return (
+        _resolve_trusted_node_path(
+            path,
+            platform=platform,
+            env=env,
             cwd=cwd,
             temp_dirs=temp_dirs,
+            euid=euid,
+            allowed_group_write_gids=allowed_group_write_gids,
             stat_fn=stat_fn,
+            lstat_fn=lstat_fn,
             realpath_fn=realpath_fn,
             access_fn=access_fn,
         )
-    return _is_trusted_posix_path(
-        raw_str,
-        platform=target_platform,
-        env=env_map,
-        cwd=cwd,
-        temp_dirs=temp_dirs,
-        euid=euid,
-        allowed_group_write_gids=allowed_group_write_gids,
-        stat_fn=stat_fn,
-        lstat_fn=lstat_fn,
-        realpath_fn=realpath_fn,
-        access_fn=access_fn,
+        is not None
     )
 
 
 def _glob_sorted(base: Path, pattern: str, *, limit: int = 64) -> list[Path]:
-    if not base.is_dir():
-        return []
     try:
+        if not base.is_dir():
+            return []
         return sorted(base.glob(pattern), reverse=True)[:limit]
     except OSError:
         return []
@@ -539,32 +684,63 @@ def _minimal_probe_env() -> dict[str, str]:
     return {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"}
 
 
+def _validate_and_resolve_trusted_path(
+    path: str | os.PathLike[str],
+    trust_checker: Callable[[str | os.PathLike[str]], bool],
+) -> str | None:
+    """Trust-check and resolve once; never return an unvalidated resolved path."""
+    if trust_checker is is_trusted_node_path:
+        return _resolve_trusted_node_path(path)
+    raw_str = os.fspath(path)
+    if not raw_str or "\x00" in raw_str or not trust_checker(path):
+        return None
+    resolved_str = _safe_realpath(raw_str, os.path.realpath)
+    if not resolved_str or not trust_checker(resolved_str):
+        return None
+    return resolved_str
+
+
 def _parse_probe_payload(
-    stdout: str,
+    stdout: str | bytes,
     *,
     min_major: int,
     trust_checker: Callable[[str | os.PathLike[str]], bool],
 ) -> NodeProbeResult | None:
+    if isinstance(stdout, bytes):
+        text = stdout.decode("utf-8", errors="replace")
+    elif isinstance(stdout, str):
+        text = stdout
+    else:
+        return None
+
     try:
-        payload = json.loads(stdout.strip())
-    except json.JSONDecodeError:
+        payload = json.loads(text.strip())
+    except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None
 
     raw_version = payload.get("v")
     raw_exec_path = payload.get("e")
-    if not isinstance(raw_version, str) or not isinstance(raw_exec_path, str) or not raw_exec_path.strip():
+    if (
+        not isinstance(raw_version, str)
+        or not isinstance(raw_exec_path, str)
+        or not raw_exec_path.strip()
+    ):
         return None
 
     parsed = parse_node_version(raw_version)
-    if parsed is None or parsed[0] < min_major or not trust_checker(raw_exec_path):
+    if parsed is None or parsed[0] < min_major:
         return None
 
-    resolved_exec = _safe_realpath(raw_exec_path, os.path.realpath)
+    resolved_exec = _validate_and_resolve_trusted_path(raw_exec_path, trust_checker)
     if not resolved_exec:
         return None
-    return NodeProbeResult(path=Path(resolved_exec), version=parsed, version_str=format_node_version(parsed))
+    return NodeProbeResult(
+        path=Path(resolved_exec),
+        version=parsed,
+        version_str=format_node_version(parsed),
+    )
 
 
 def probe_node_executable(
@@ -575,9 +751,7 @@ def probe_node_executable(
     trust_checker: Callable[[str | os.PathLike[str]], bool] = is_trusted_node_path,
 ) -> NodeProbeResult | None:
     """Safely probe a candidate Node.js binary after pre-execution trust verification."""
-    if not trust_checker(path):
-        return None
-    resolved_str = _safe_realpath(os.fspath(path), os.path.realpath)
+    resolved_str = _validate_and_resolve_trusted_path(path, trust_checker)
     if not resolved_str:
         return None
     resolved = Path(resolved_str)
@@ -587,6 +761,8 @@ def probe_node_executable(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "shell": False,
         "timeout": timeout,
         "cwd": _neutral_probe_cwd(resolved),
@@ -601,7 +777,7 @@ def probe_node_executable(
             check=False,
             **run_kwargs,  # type: ignore[arg-type]
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, ValueError):
         return None
     if proc.returncode != 0 or not proc.stdout:
         return None
@@ -615,15 +791,13 @@ def _dedupe_trusted_candidates(
     unique: list[Path] = []
     seen: set[str] = set()
     for candidate in candidates:
-        if not trust_checker(candidate):
+        resolved = _validate_and_resolve_trusted_path(candidate, trust_checker)
+        if not resolved:
             continue
-        real = _safe_realpath(os.fspath(candidate), os.path.realpath)
-        if not real:
-            continue
-        key = real.lower() if sys.platform in ("win32", "darwin") else real
+        key = resolved.lower() if sys.platform in ("win32", "darwin") else resolved
         if key not in seen:
             seen.add(key)
-            unique.append(candidate)
+            unique.append(Path(resolved))
     return unique
 
 

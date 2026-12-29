@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import stat
 import subprocess
@@ -17,6 +18,7 @@ from workiq_mcp_bridge.node_runtime import (
     MIN_NODE_MAJOR,
     NodeProbeResult,
     NodeRuntimeError,
+    _glob_sorted,
     discover_node_candidates,
     find_trusted_host_node,
     format_node_version,
@@ -35,39 +37,70 @@ def _fake_stat(mode: int, uid: int = 0, gid: int = 0) -> SimpleNamespace:
 def test_parse_node_version_strict() -> None:
     assert MIN_NODE_MAJOR == 22
     assert parse_node_version("v22.0.0") == (22, 0, 0)
-    assert parse_node_version("v26.15.1\n") == (26, 15, 1)
+    assert parse_node_version("v26.15.1") == (26, 15, 1)
     assert format_node_version((26, 15, 1)) == "26.15.1"
 
-    # Reject missing v, partial semver, pre-releases, trailing text, empty.
-    for bad in ("22.0.0", "v22.0", "v22", "v22.0.0-rc.1", "v24.1.0-nightly.1", "v22.0.0 extra", ""):
+    # Reject missing v, whitespace/newlines, leading zeros, Unicode digits, oversized digits,
+    # partial semver, pre-releases, trailing text, empty.
+    for bad in (
+        "22.0.0",
+        "v26.15.1\n",
+        " v22.0.0 ",
+        "v022.0.0",
+        "v22.00.0",
+        "v22.0.01",
+        "v２２.０.０",
+        f"v{'9' * 5000}.0.0",
+        "v1234567890.0.0",
+        "v22.0",
+        "v22",
+        "v22.0.0-rc.1",
+        "v24.1.0-nightly.1",
+        "v22.0.0 extra",
+        "",
+    ):
         assert parse_node_version(bad) is None
 
 
 def test_is_explicit_node_path() -> None:
-    # Explicit Node paths trigger handling.
-    assert is_explicit_node_path("/opt/homebrew/bin/node") is True
-    assert is_explicit_node_path("/usr/local/bin/NODE") is True
-    assert is_explicit_node_path("./node") is True
-    assert is_explicit_node_path(r"C:\Program Files\nodejs\node.exe") is True
-    assert is_explicit_node_path(r"C:\Program Files\nodejs\NODE.EXE") is True
+    # Linux (strict POSIX: '/' only, exact lowercase "node").
+    assert is_explicit_node_path("/opt/homebrew/bin/node", platform="linux") is True
+    assert is_explicit_node_path("./node", platform="linux") is True
+    assert is_explicit_node_path("/usr/local/bin/NODE", platform="linux") is False
+    assert is_explicit_node_path("/usr/local/bin/node.exe", platform="linux") is False
+    assert is_explicit_node_path(r"dir\node", platform="linux") is False
+    assert is_explicit_node_path(r"C:\Program Files\nodejs\node.exe", platform="linux") is False
 
-    # Bare commands and non-Node paths must NEVER trigger Node fallback.
-    for untouched in (
-        "",
-        "node",
-        "node.exe",
-        "NODE",
-        "npx",
-        "workiq",
-        "python3",
-        "/opt/homebrew/bin/npx",
-        "/usr/bin/python3",
-        "/opt/homebrew/bin/workiq",
-        r"C:\Program Files\nodejs\npx.cmd",
-        "/opt/homebrew/bin/node/",
-        "/opt/homebrew/bin/node\x00",
-    ):
-        assert is_explicit_node_path(untouched) is False
+    # macOS (POSIX '/' only, case-insensitive "node", never "node.exe").
+    assert is_explicit_node_path("/opt/homebrew/bin/node", platform="darwin") is True
+    assert is_explicit_node_path("/usr/local/bin/NODE", platform="darwin") is True
+    assert is_explicit_node_path("/usr/local/bin/node.exe", platform="darwin") is False
+    assert is_explicit_node_path(r"dir\node", platform="darwin") is False
+
+    # Windows ('/' or '\', case-insensitive "node" or "node.exe").
+    assert is_explicit_node_path(r"C:\Program Files\nodejs\node.exe", platform="win32") is True
+    assert is_explicit_node_path(r"C:\Program Files\nodejs\NODE.EXE", platform="win32") is True
+    assert is_explicit_node_path("C:/Program Files/nodejs/node.exe", platform="win32") is True
+    assert is_explicit_node_path(r"C:\Program Files\nodejs\node", platform="win32") is True
+
+    # Bare commands and non-Node paths must NEVER trigger Node fallback on any platform.
+    for plat in ("linux", "darwin", "win32"):
+        for untouched in (
+            "",
+            "node",
+            "node.exe",
+            "NODE",
+            "npx",
+            "workiq",
+            "python3",
+            "/opt/homebrew/bin/npx",
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/workiq",
+            r"C:\Program Files\nodejs\npx.cmd",
+            "/opt/homebrew/bin/node/",
+            "/opt/homebrew/bin/node\x00",
+        ):
+            assert is_explicit_node_path(untouched, platform=plat) is False
 
 
 def test_is_trusted_node_path_posix_ownership_and_permissions() -> None:
@@ -207,6 +240,98 @@ def test_is_trusted_node_path_posix_ownership_and_permissions() -> None:
         is True
     )
 
+    # 11. Symlinked directory inside a world-writable ancestor MUST be rejected even when
+    # the final 'node' component is a regular file (NOT a symlink itself)!
+    ww_stats = {
+        **base_dirs,
+        "/shared": _fake_stat(stat.S_IFDIR | 0o777, uid=0, gid=0),
+        "/shared/binlink": _fake_stat(stat.S_IFDIR | 0o755, uid=euid, gid=admin_gid),
+        "/shared/binlink/node": _fake_stat(stat.S_IFREG | 0o555, uid=euid, gid=admin_gid),
+    }
+    ww_lstats = {
+        **ww_stats,
+        "/shared/binlink": _fake_stat(stat.S_IFLNK | 0o777, uid=euid, gid=admin_gid),
+    }
+    assert (
+        run_trust(
+            "/shared/binlink/node",
+            stats=ww_stats,
+            lstats=ww_lstats,
+            realpaths={"/shared/binlink/node": "/opt/homebrew/Cellar/node/26.15.1/bin/node"},
+        )
+        is False
+    )
+
+    # 12. Symlinked intermediate directory owned by another user -> REJECTED.
+    other_dir_link_stats = {
+        **base_dirs,
+        "/opt/binlink": _fake_stat(stat.S_IFDIR | 0o755, uid=euid, gid=admin_gid),
+        "/opt/binlink/node": _fake_stat(stat.S_IFREG | 0o555, uid=euid, gid=admin_gid),
+    }
+    other_dir_link_lstats = {
+        **other_dir_link_stats,
+        "/opt/binlink": _fake_stat(stat.S_IFLNK | 0o777, uid=999, gid=0),
+    }
+    assert (
+        run_trust(
+            "/opt/binlink/node",
+            stats=other_dir_link_stats,
+            lstats=other_dir_link_lstats,
+            realpaths={"/opt/binlink/node": "/opt/homebrew/Cellar/node/26.15.1/bin/node"},
+        )
+        is False
+    )
+
+
+def test_is_trusted_node_path_posix_works_under_windows_os_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX trust evaluation must use posixpath.normpath, not host os.path.normpath."""
+    # Swap os.path to ntpath (as on Windows) without mutating posixpath itself.
+    monkeypatch.setattr(os, "path", ntpath)
+
+    euid = 501
+    stats = {
+        "/": _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0),
+        "/opt": _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0),
+        "/opt/homebrew": _fake_stat(stat.S_IFDIR | 0o755, uid=euid, gid=0),
+        "/opt/homebrew/bin": _fake_stat(stat.S_IFDIR | 0o755, uid=euid, gid=0),
+        "/opt/homebrew/bin/node": _fake_stat(stat.S_IFREG | 0o755, uid=euid, gid=0),
+        "/tmp": _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0),
+        "/tmp/node": _fake_stat(stat.S_IFREG | 0o755, uid=euid, gid=0),
+    }
+
+    assert (
+        is_trusted_node_path(
+            "/opt/homebrew/bin/node",
+            platform="darwin",
+            env={"TMPDIR": "/tmp"},
+            cwd="/workspace",
+            euid=euid,
+            allowed_group_write_gids=(0,),
+            stat_fn=lambda p: stats[str(p)],
+            lstat_fn=lambda p: stats[str(p)],
+            realpath_fn=lambda p: p,
+            access_fn=lambda _p, _m: True,
+        )
+        is True
+    )
+    assert (
+        is_trusted_node_path(
+            "/tmp/node",
+            platform="linux",
+            env={"TMPDIR": "/tmp"},
+            cwd="/workspace",
+            euid=euid,
+            allowed_group_write_gids=(0,),
+            stat_fn=lambda p: stats[str(p)],
+            lstat_fn=lambda p: stats[str(p)],
+            realpath_fn=lambda p: p,
+            access_fn=lambda _p, _m: True,
+        )
+        is False
+    )
+
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX filesystem permissions test")
 def test_is_trusted_node_path_real_posix_tmp_rejected(tmp_path: Path) -> None:
@@ -241,15 +366,18 @@ def test_is_trusted_node_path_windows_rules() -> None:
 
     assert check_win(r"C:\Program Files\nodejs\node.exe") is True
     assert check_win(r"C:\Program Files (x86)\nodejs\node.exe") is True
-    assert check_win(r"C:\Windows\System32\node.exe") is True
     assert check_win(r"C:\Users\dev\AppData\Local\Programs\nodejs\node.exe") is True
     assert check_win(r"C:\Program Files\nodejs\node.exe", cwd="C:\\") is True
 
-    # Untrusted roots, prefix-confusion tricks, temp dirs, UNC, CWD, relative paths.
+    # SystemRoot (including SystemRoot\Temp), untrusted roots, prefix-confusion tricks,
+    # temp dirs, UNC, CWD, traversal, and relative paths MUST be rejected.
+    assert check_win(r"C:\Windows\Temp\node.exe") is False
+    assert check_win(r"C:\Windows\System32\node.exe") is False
     assert check_win(r"C:\Tools\nodejs\node.exe") is False
     assert check_win(r"D:\nodejs\node.exe") is False
     assert check_win(r"C:\Program Files Evil\nodejs\node.exe") is False
     assert check_win(r"C:\Users\dev\AppData\Local\Temp\node.exe") is False
+    assert check_win(r"C:\Program Files\nodejs\..\..\Windows\Temp\node.exe") is False
     assert check_win(r"\\attacker\share\node.exe") is False
     assert check_win(r"C:\work\project\node.exe") is False
     assert check_win(r"nodejs\node.exe") is False
@@ -257,25 +385,47 @@ def test_is_trusted_node_path_windows_rules() -> None:
     assert check_win(r"C:\Program Files\nodejs\node.exe", is_reg=False) is False
 
 
-def test_discover_node_candidates_respects_allow_path(tmp_path: Path) -> None:
-    custom_bin = tmp_path / "custom-path-bin"
-    env = {"PATH": str(custom_bin)}
+def test_discover_node_candidates_respects_allow_path() -> None:
+    env = {"PATH": "/custom/bin:/usr/local/bin"}
+    fake_home = Path("/nonexistent-test-home")
 
     service_candidates = discover_node_candidates(
         allow_path=False,
         platform="linux",
         env=env,
-        home=tmp_path / "home",
+        home=fake_home,
     )
-    assert (custom_bin / "node") not in service_candidates
+    assert (Path("/custom/bin") / "node") not in service_candidates
 
     interactive_candidates = discover_node_candidates(
         allow_path=True,
         platform="linux",
         env=env,
-        home=tmp_path / "home",
+        home=fake_home,
     )
-    assert (custom_bin / "node") in interactive_candidates
+    assert (Path("/custom/bin") / "node") in interactive_candidates
+
+
+def test_glob_sorted_ignores_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Path.glob raising PermissionError must return [] rather than aborting discovery.
+    def deny_glob(self, _pattern):
+        raise PermissionError("Permission denied")
+
+    monkeypatch.setattr(Path, "glob", deny_glob)
+    assert _glob_sorted(tmp_path, "v*/bin/node") == []
+
+    # 2. Path.is_dir raising PermissionError must also return [] cleanly.
+    def deny_is_dir(self):
+        raise PermissionError("Permission denied")
+
+    monkeypatch.setattr(Path, "is_dir", deny_is_dir)
+    assert _glob_sorted(tmp_path, "v*/bin/node") == []
+    # discover_node_candidates continues without raising.
+    candidates = discover_node_candidates(platform="linux", env={}, home=tmp_path)
+    assert Path("/usr/local/bin/node") in candidates
 
 
 def test_probe_node_executable_enforces_pre_and_post_trust_and_min_major(
@@ -283,10 +433,14 @@ def test_probe_node_executable_enforces_pre_and_post_trust_and_min_major(
 ) -> None:
     called: list[list[str]] = []
 
+    def is_trusted_marker(p: str | os.PathLike[str]) -> bool:
+        return "/trusted/" in str(p).replace("\\", "/")
+
     def fake_run(cmd, **kwargs):
         called.append(cmd)
         assert kwargs["shell"] is False
         assert kwargs["timeout"] == 5.0
+        assert kwargs["errors"] == "replace"
         assert "NODE_OPTIONS" not in kwargs["env"]
         assert cmd[1:] == ["-p", "JSON.stringify({v:process.version,e:process.execPath})"]
         return subprocess.CompletedProcess(
@@ -305,7 +459,7 @@ def test_probe_node_executable_enforces_pre_and_post_trust_and_min_major(
     # 2. Trusted candidate with trusted execPath -> accepted.
     res = probe_node_executable(
         "/trusted/bin/node",
-        trust_checker=lambda p: str(p).startswith("/trusted/"),
+        trust_checker=is_trusted_marker,
     )
     assert res is not None
     assert res.version == (24, 3, 0)
@@ -325,7 +479,7 @@ def test_probe_node_executable_enforces_pre_and_post_trust_and_min_major(
     assert (
         probe_node_executable(
             "/trusted/bin/node",
-            trust_checker=lambda p: str(p).startswith("/trusted/"),
+            trust_checker=is_trusted_marker,
         )
         is None
     )
@@ -354,6 +508,119 @@ def test_probe_node_executable_enforces_pre_and_post_trust_and_min_major(
 
     monkeypatch.setattr(subprocess, "run", timeout_run)
     assert probe_node_executable("/trusted/bin/node", trust_checker=lambda _p: True) is None
+
+
+def test_probe_does_not_reresolve_to_unvalidated_binary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """probe_node_executable must trust-check and resolve ONCE, executing that exact path."""
+    import workiq_mcp_bridge.node_runtime as nr
+
+    executed: list[str] = []
+    realpath_calls: list[str] = []
+
+    if sys.platform == "win32":
+        raw_input = r"C:\Program Files\nodejs\link-node.exe"
+        validated_target = r"C:\Program Files\nodejs\node.exe"
+        evil_target = r"C:\Windows\Temp\evil.exe"
+        monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
+        monkeypatch.setattr(os, "stat", lambda _p: _fake_stat(stat.S_IFREG | 0o755))
+        monkeypatch.setattr(os, "access", lambda _p, _m: True)
+    else:
+        raw_input = "/opt/homebrew/bin/node"
+        validated_target = "/opt/homebrew/Cellar/node/26.15.1/bin/node"
+        evil_target = "/tmp/evil-node"
+        euid = os.geteuid() if hasattr(os, "geteuid") else 0
+        fake_stats = {
+            "/": _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0),
+            "/opt": _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0),
+            "/opt/homebrew": _fake_stat(stat.S_IFDIR | 0o755, uid=euid, gid=0),
+            "/opt/homebrew/bin": _fake_stat(stat.S_IFDIR | 0o755, uid=euid, gid=0),
+            "/opt/homebrew/Cellar": _fake_stat(stat.S_IFDIR | 0o755, uid=euid, gid=0),
+            "/opt/homebrew/Cellar/node": _fake_stat(stat.S_IFDIR | 0o755, uid=euid, gid=0),
+            "/opt/homebrew/Cellar/node/26.15.1": _fake_stat(stat.S_IFDIR | 0o755, uid=euid, gid=0),
+            "/opt/homebrew/Cellar/node/26.15.1/bin": _fake_stat(
+                stat.S_IFDIR | 0o755, uid=euid, gid=0
+            ),
+            validated_target: _fake_stat(stat.S_IFREG | 0o755, uid=euid, gid=0),
+        }
+        fake_lstats = {
+            **fake_stats,
+            raw_input: _fake_stat(stat.S_IFLNK | 0o777, uid=euid, gid=0),
+        }
+        monkeypatch.setattr(os, "stat", lambda p: fake_stats[str(p)])
+        monkeypatch.setattr(os, "lstat", lambda p: fake_lstats[str(p)])
+        monkeypatch.setattr(os, "access", lambda _p, _m: True)
+
+    def tricky_realpath(p: str) -> str:
+        s = str(p)
+        if s == raw_input:
+            realpath_calls.append(s)
+            # First call resolves to validated_target; any second re-resolution would return evil!
+            return validated_target if len(realpath_calls) == 1 else evil_target
+        return s
+
+    def fake_run(cmd, **_kwargs):
+        executed.append(cmd[0])
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"v": "v26.15.1", "e": validated_target}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(os.path, "realpath", tricky_realpath)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    res = nr.probe_node_executable(raw_input)
+    assert res is not None
+    assert executed == [validated_target]
+    assert realpath_calls == [raw_input]
+    assert str(res.path) == validated_target
+
+
+def test_discovery_survives_malformed_probe_outputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-UTF-8 output, 5000-digit versions, Unicode digits, and leading zeros must not abort scan."""
+    bad_utf8 = tmp_path / "node_utf8"
+    bad_huge = tmp_path / "node_huge"
+    bad_unicode = tmp_path / "node_unicode"
+    bad_leading_zero = tmp_path / "node_leading_zero"
+    good_node = tmp_path / "node_good"
+    for p in (bad_utf8, bad_huge, bad_unicode, bad_leading_zero, good_node):
+        p.write_text("", encoding="utf-8")
+
+    bad_utf8_real = os.path.realpath(str(bad_utf8))
+    bad_huge_real = os.path.realpath(str(bad_huge))
+    bad_unicode_real = os.path.realpath(str(bad_unicode))
+    bad_leading_zero_real = os.path.realpath(str(bad_leading_zero))
+    good_node_real = os.path.realpath(str(good_node))
+
+    outputs: dict[str, object] = {
+        bad_utf8_real: UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "invalid start byte"),
+        bad_huge_real: json.dumps({"v": f"v{'9' * 5000}.0.0", "e": bad_huge_real}),
+        bad_unicode_real: json.dumps({"v": "v２２.０.０", "e": bad_unicode_real}),
+        bad_leading_zero_real: json.dumps({"v": "v022.0.0", "e": bad_leading_zero_real}),
+        good_node_real: json.dumps({"v": "v24.5.0", "e": good_node_real}),
+    }
+
+    def fake_run(cmd, **_kwargs):
+        outcome = outputs[cmd[0]]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return subprocess.CompletedProcess(cmd, 0, stdout=outcome, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    best = find_trusted_host_node(
+        candidate_paths=[bad_utf8, bad_huge, bad_unicode, bad_leading_zero, good_node],
+        trust_checker=lambda _p: True,
+    )
+    assert best is not None
+    assert best.version == (24, 5, 0)
+    assert str(best.path) == good_node_real
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Shebang executable probe test")
