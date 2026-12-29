@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import secrets
+import time
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,7 +42,10 @@ DEFAULT_UPSTREAM_PROTOCOL_VERSION = "2025-06-18"
 DEFAULT_TTL_MS = 300_000
 DEFAULT_CACHE_SCOPE = "private"
 ROUTING_HEADER_MISMATCH_CODE = -32020
+AUTH_REQUIRED_CODE = -32002
 STDIO_LINE_LIMIT = 16 * 1024 * 1024  # 16 MiB for large Graph/WorkIQ payloads
+STDERR_RING_MAX_LINES = 30
+STDERR_LINE_MAX_CHARS = 400
 
 META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
 META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
@@ -92,6 +97,126 @@ class UpstreamTimeoutError(UpstreamError):
     """Raised when an upstream stdio RPC exceeds the configured timeout."""
 
 
+class UpstreamAuthRequiredError(UpstreamError):
+    """Raised when the upstream server requires interactive re-authentication."""
+
+
+_WORKIQ_AUTH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bAADSTS\d+\b", re.IGNORECASE),
+    re.compile(r"\b530084\b"),
+    re.compile(
+        r"\b(?:interaction_required|login_required|consent_required|invalid_grant)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bInvalidAuthenticationToken\b", re.IGNORECASE),
+    re.compile(r"\bworkiq\s+auth\s+login\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:re-?auth(?:enticat\w*)?|authentication\s+(?:required|failed|expired)|"
+        r"token\s+(?:expired|invalid|protection))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:no\s+(?:cached\s+)?account|sign\s+in\s+(?:again|required)|"
+        r"accept[\s_-]eula|eula\s+(?:not\s+accepted|required))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bMsal(?:UiRequired|Client|Service)Exception\b", re.IGNORECASE),
+)
+
+
+def is_workiq_upstream(command: str, args: Sequence[str]) -> bool:
+    """Return True when the configured upstream stdio server is WorkIQ."""
+    cmd_name = os.path.basename(command).lower()
+    if cmd_name in ("workiq", "workiq.exe", "workiq.cmd"):
+        return True
+    for arg in args:
+        norm = arg.replace("\\", "/").lower()
+        base = os.path.basename(norm)
+        if base in ("workiq", "workiq.exe", "workiq.cmd", "workiq.js", "workiq.mjs"):
+            return True
+        if "@microsoft/workiq" in norm:
+            return True
+    return False
+
+
+def extract_workiq_account(args: Sequence[str]) -> str | None:
+    """Extract ``--account <email>`` from WorkIQ CLI arguments when present."""
+    for idx, arg in enumerate(args):
+        if arg == "--account" and idx + 1 < len(args):
+            candidate = args[idx + 1].strip()
+            return candidate or None
+        if arg.startswith("--account="):
+            candidate = arg.split("=", 1)[1].strip()
+            return candidate or None
+    return None
+
+
+def workiq_reauth_remedy(account: str | None = None) -> str:
+    """Return an actionable operator remedy for WorkIQ interactive re-authentication."""
+    acct_flag = f" --account {account}" if account else ""
+    return (
+        f"WorkIQ needs interactive re-authentication. Run `workiq auth login{acct_flag}` "
+        "in your work browser profile (if Token Protection 530084 appears, sign in via "
+        "Edge/Safari with Platform SSO), then retry."
+    )
+
+
+def detect_workiq_auth_text(text: str) -> str | None:
+    """Return a concise excerpt if ``text`` indicates WorkIQ re-authentication is required."""
+    if not text:
+        return None
+    for pattern in _WORKIQ_AUTH_PATTERNS:
+        if pattern.search(text):
+            cleaned = " ".join(text.split())
+            return cleaned[:300]
+    return None
+
+
+def detect_workiq_result_auth_issue(result: dict[str, Any]) -> str | None:
+    """Inspect a WorkIQ MCP ``tools/call`` result for authentication failures."""
+    chunks: list[str] = []
+    is_error = bool(result.get("isError"))
+
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = str(item.get("text") or "").strip()
+                if text:
+                    chunks.append(text)
+
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        entries: list[dict[str, Any]] = []
+        raw_results = structured.get("results")
+        if isinstance(raw_results, list):
+            entries = [e for e in raw_results if isinstance(e, dict)]
+        elif "statusCode" in structured:
+            entries = [structured]
+
+        if entries and all(int(e.get("statusCode") or 0) == 401 for e in entries):
+            err_detail = json.dumps(entries[0].get("error") or entries[0])[:300]
+            return f"Graph HTTP 401 Unauthorized: {err_detail}"
+
+        for entry in entries:
+            status = int(entry.get("statusCode") or 0)
+            if status in (401, 403) and entry.get("error"):
+                match = detect_workiq_auth_text(json.dumps(entry["error"]))
+                if match:
+                    return f"Graph HTTP {status}: {match}"
+
+        if is_error:
+            chunks.append(json.dumps(structured))
+
+    if is_error:
+        combined = " ".join(chunks)
+        match = detect_workiq_auth_text(combined)
+        if match:
+            return match
+
+    return None
+
+
 def decode_mcp_header_value(raw: str) -> str:
     """Decode a plain or ``=?base64?...?=`` MCP routing header value.
 
@@ -141,11 +266,16 @@ class StdioMcpSupervisor:
         self._lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=STDERR_RING_MAX_LINES)
         self._next_id = 1
         self._initialized = False
         self._tools_cache: list[dict[str, Any]] | None = None
         self._upstream_instructions: str | None = None
         self._closed = False
+        self._is_workiq = is_workiq_upstream(command, args)
+        self._workiq_account = extract_workiq_account(args) if self._is_workiq else None
+        self._auth_required = False
+        self._last_error: dict[str, Any] | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -164,14 +294,71 @@ class StdioMcpSupervisor:
     def instructions(self) -> str:
         return self._upstream_instructions or DEFAULT_WORKIQ_INSTRUCTIONS
 
+    def _stderr_tail(self, limit: int = 5) -> list[str]:
+        if not self._stderr_lines:
+            return []
+        return list(self._stderr_lines)[-limit:]
+
+    def _record_error(
+        self,
+        *,
+        code: int,
+        message: str,
+        auth_required: bool = False,
+        remedy: str | None = None,
+    ) -> dict[str, Any]:
+        if auth_required:
+            self._auth_required = True
+        entry: dict[str, Any] = {
+            "code": code,
+            "message": message[:400],
+            "auth_required": auth_required,
+            "at": round(time.time(), 3),
+        }
+        if remedy:
+            entry["remedy"] = remedy
+        tail = self._stderr_tail(5)
+        if tail:
+            entry["stderr_tail"] = tail
+        self._last_error = entry
+        return entry
+
+    def _clear_error(self) -> None:
+        self._auth_required = False
+        self._last_error = None
+
+    def _build_workiq_auth_error(self, detail: str) -> UpstreamAuthRequiredError:
+        remedy = workiq_reauth_remedy(self._workiq_account)
+        message = f"WorkIQ re-authentication required: {detail}. {remedy}"
+        err_record = self._record_error(
+            code=AUTH_REQUIRED_CODE,
+            message=message,
+            auth_required=True,
+            remedy=remedy,
+        )
+        logger.error("WorkIQ re-authentication required: %s", detail)
+        data: dict[str, Any] = {
+            "auth_required": True,
+            "detail": detail,
+            "remedy": remedy,
+        }
+        if "stderr_tail" in err_record:
+            data["stderr_tail"] = err_record["stderr_tail"]
+        return UpstreamAuthRequiredError(AUTH_REQUIRED_CODE, message, data=data)
+
     def health_snapshot(self) -> dict[str, Any]:
         """Return safe, unauthenticated health metadata (never includes secrets/data)."""
-        return {
+        snapshot: dict[str, Any] = {
             "status": "ok",
             "upstream_ready": self.is_ready,
             "tools_count": self.tools_count,
             "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
         }
+        if self._auth_required:
+            snapshot["auth_required"] = True
+        if self._last_error is not None:
+            snapshot["last_error"] = copy.deepcopy(self._last_error)
+        return snapshot
 
     async def start(self) -> None:
         """Eagerly start the upstream child process and warm the tool cache."""
@@ -213,6 +400,11 @@ class StdioMcpSupervisor:
                 params,
                 timeout=self.request_timeout,
             )
+            if self._is_workiq:
+                auth_issue = detect_workiq_result_auth_issue(result)
+                if auth_issue is not None:
+                    raise self._build_workiq_auth_error(auth_issue)
+            self._clear_error()
             return copy.deepcopy(result)
 
     async def close(self) -> None:
@@ -246,10 +438,11 @@ class StdioMcpSupervisor:
                 env=env,
             )
         except OSError as exc:
-            raise UpstreamDisconnectedError(
-                -32000, f"Failed to spawn upstream MCP process: {exc}"
-            ) from exc
+            msg = f"Failed to spawn upstream MCP process: {exc}"
+            self._record_error(code=-32000, message=msg)
+            raise UpstreamDisconnectedError(-32000, msg) from exc
 
+        self._stderr_lines.clear()
         self._process = process
         self._stderr_task = asyncio.create_task(self._drain_stderr(process))
 
@@ -285,14 +478,26 @@ class StdioMcpSupervisor:
             raise
 
     async def _drain_stderr(self, process: asyncio.subprocess.Process) -> None:
-        """Continuously discard stderr so the child process never blocks on a full pipe."""
+        """Continuously drain stderr into a bounded diagnostic ring buffer."""
         if process.stderr is None:
             return
+        buf = ""
         try:
             while True:
                 chunk = await process.stderr.read(4096)
                 if not chunk:
                     break
+                buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in buf:
+                    raw_line, buf = buf.split("\n", 1)
+                    cleaned = " ".join(raw_line.split())[:STDERR_LINE_MAX_CHARS]
+                    if cleaned:
+                        self._stderr_lines.append(cleaned)
+                        if self._is_workiq and detect_workiq_auth_text(cleaned):
+                            logger.warning("WorkIQ auth stderr: %s", cleaned)
+            if buf.strip():
+                cleaned = " ".join(buf.split())[:STDERR_LINE_MAX_CHARS]
+                self._stderr_lines.append(cleaned)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -363,6 +568,51 @@ class StdioMcpSupervisor:
                 -32000, "Upstream MCP process disconnected while sending notification"
             ) from exc
 
+    async def _raise_timeout_locked(self, method: str, timeout: float) -> None:
+        tail = self._stderr_tail(5)
+        stderr_joined = "\n".join(tail)
+        await self._disconnect_locked()
+        if self._is_workiq:
+            auth_match = detect_workiq_auth_text(stderr_joined)
+            if auth_match is not None:
+                raise self._build_workiq_auth_error(
+                    f"timed out during '{method}' ({auth_match})"
+                )
+            if method == "tools/call":
+                remedy = workiq_reauth_remedy(self._workiq_account)
+                msg = (
+                    f"Upstream MCP request '{method}' timed out after {timeout:.0f}s "
+                    f"(WorkIQ may be waiting on interactive sign-in). {remedy}"
+                )
+                self._record_error(
+                    code=-32001, message=msg, auth_required=False, remedy=remedy
+                )
+                data: dict[str, Any] = {"auth_suspected": True, "remedy": remedy}
+                if tail:
+                    data["stderr_tail"] = tail
+                raise UpstreamTimeoutError(-32001, msg, data=data)
+        msg = f"Upstream MCP request '{method}' timed out after {timeout:.0f}s"
+        self._record_error(code=-32001, message=msg)
+        raise UpstreamTimeoutError(-32001, msg, data={"stderr_tail": tail} if tail else None)
+
+    async def _raise_stdout_closed_locked(self) -> None:
+        # Give stderr drain a brief moment to capture the final diagnostic line before closing.
+        await asyncio.sleep(0.02)
+        tail = self._stderr_tail(5)
+        stderr_joined = "\n".join(tail)
+        await self._disconnect_locked()
+        if self._is_workiq:
+            auth_match = detect_workiq_auth_text(stderr_joined)
+            if auth_match is not None:
+                raise self._build_workiq_auth_error(auth_match)
+        msg = "Upstream MCP process closed stdout before responding"
+        if tail:
+            msg = f"{msg} (stderr: {tail[-1]})"
+        self._record_error(code=-32000, message=msg)
+        raise UpstreamDisconnectedError(
+            -32000, msg, data={"stderr_tail": tail} if tail else None
+        )
+
     async def _raw_request_locked(
         self,
         method: str,
@@ -407,17 +657,11 @@ class StdioMcpSupervisor:
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                await self._disconnect_locked()
-                raise UpstreamTimeoutError(
-                    -32001, f"Upstream MCP request '{method}' timed out after {timeout:.0f}s"
-                )
+                await self._raise_timeout_locked(method, timeout)
             try:
                 line = await asyncio.wait_for(process.stdout.readline(), timeout=remaining)
-            except asyncio.TimeoutError as exc:
-                await self._disconnect_locked()
-                raise UpstreamTimeoutError(
-                    -32001, f"Upstream MCP request '{method}' timed out after {timeout:.0f}s"
-                ) from exc
+            except asyncio.TimeoutError:
+                await self._raise_timeout_locked(method, timeout)
             except ValueError as exc:
                 # StreamReader line limit exceeded.
                 await self._disconnect_locked()
@@ -426,10 +670,7 @@ class StdioMcpSupervisor:
                 ) from exc
 
             if not line:
-                await self._disconnect_locked()
-                raise UpstreamDisconnectedError(
-                    -32000, "Upstream MCP process closed stdout before responding"
-                )
+                await self._raise_stdout_closed_locked()
 
             text = line.decode("utf-8", errors="replace").strip()
             if not text:
@@ -473,6 +714,11 @@ class StdioMcpSupervisor:
                 if not isinstance(code, int):
                     code = -32603
                 err_msg = str(err.get("message", "Upstream MCP error"))
+                if self._is_workiq:
+                    auth_match = detect_workiq_auth_text(err_msg)
+                    if auth_match is not None:
+                        raise self._build_workiq_auth_error(auth_match)
+                self._record_error(code=code, message=err_msg)
                 raise UpstreamError(code, err_msg, err.get("data"))
 
             result = message.get("result")

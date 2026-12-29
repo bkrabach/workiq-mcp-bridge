@@ -15,6 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from click.testing import CliRunner
 
 from workiq_mcp_bridge.bridge import (
+    AUTH_REQUIRED_CODE,
     DEFAULT_CACHE_SCOPE,
     DEFAULT_TTL_MS,
     META_PROTOCOL_VERSION,
@@ -530,6 +531,250 @@ async def test_upstream_crash_no_replay_and_lazy_recovery(bridge_env) -> None:
     health_up = await (await client.get("/health")).json()
     assert health_up["upstream_ready"] is True
     assert health_up["tools_count"] == 2
+    assert not health_up.get("auth_required")
     counters_after = json.loads(counter_file.read_text(encoding="utf-8"))
     assert counters_after["initialize"] == 2
     assert counters_after["call:mutate"] == 1
+
+
+async def test_workiq_auth_error_bubbles_and_clears_on_recovery(tmp_path: Path) -> None:
+    script_path = tmp_path / "workiq.js"
+    script_path.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import sys
+
+            for raw in sys.stdin:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                msg = json.loads(raw)
+                req_id = msg.get("id")
+                method = msg.get("method")
+                params = msg.get("params") or {}
+                if req_id is None:
+                    continue
+                if method == "initialize":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {"name": "WorkIQ", "version": "1.0.0"},
+                        },
+                    }
+                elif method == "tools/list":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"tools": [{"name": "fetch", "inputSchema": {"type": "object"}}]},
+                    }
+                elif method == "tools/call":
+                    mode = (params.get("arguments") or {}).get("mode")
+                    if mode == "401":
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "structuredContent": {
+                                    "results": [
+                                        {
+                                            "statusCode": 401,
+                                            "error": {"code": "InvalidAuthenticationToken"},
+                                        }
+                                    ]
+                                },
+                                "isError": False,
+                            },
+                        }
+                    elif mode == "aadsts":
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": "AADSTS530084: Token protection required; run workiq auth login",
+                                    }
+                                ],
+                                "isError": True,
+                            },
+                        }
+                    elif mode == "stderr_crash":
+                        sys.stderr.write("MsalUiRequiredException: AADSTS50076 interaction_required\\n")
+                        sys.stderr.flush()
+                        sys.exit(1)
+                    else:
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"content": [{"type": "text", "text": "ok"}], "isError": False},
+                        }
+                else:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "unknown"},
+                    }
+                sys.stdout.write(json.dumps(resp) + "\\n")
+                sys.stdout.flush()
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+
+    supervisor = StdioMcpSupervisor(
+        command=sys.executable,
+        args=(str(script_path), "--account", "user@microsoft.com"),
+        request_timeout=5.0,
+        startup_timeout=5.0,
+    )
+    app = create_app(supervisor, auth_token=TEST_TOKEN, warm_start=True)
+    headers = _auth_headers({"MCP-Protocol-Version": PROTOCOL_2026})
+
+    async with TestClient(TestServer(app)) as client:
+        # 1. Graph 401 bubbles as AUTH_REQUIRED_CODE with remedy and updates /health.
+        r401 = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "fetch", "arguments": {"mode": "401"}},
+            },
+            headers=headers,
+        )
+        body401 = await r401.json()
+        assert body401["error"]["code"] == AUTH_REQUIRED_CODE
+        assert body401["error"]["data"]["auth_required"] is True
+        assert "--account user@microsoft.com" in body401["error"]["data"]["remedy"]
+
+        health_auth = await (await client.get("/health")).json()
+        assert health_auth["auth_required"] is True
+        assert health_auth["last_error"]["auth_required"] is True
+
+        # 2. Successful call clears auth_required and last_error.
+        rok = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "fetch", "arguments": {"mode": "ok"}},
+            },
+            headers=headers,
+        )
+        assert (await rok.json())["result"]["isError"] is False
+        health_ok = await (await client.get("/health")).json()
+        assert not health_ok.get("auth_required")
+        assert "last_error" not in health_ok
+
+        # 3. isError AADSTS bubbles as AUTH_REQUIRED_CODE.
+        raad = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "fetch", "arguments": {"mode": "aadsts"}},
+            },
+            headers=headers,
+        )
+        body_aad = await raad.json()
+        assert body_aad["error"]["code"] == AUTH_REQUIRED_CODE
+        assert "530084" in body_aad["error"]["message"]
+
+        # 4. Crash with MSAL auth stderr bubbles as AUTH_REQUIRED_CODE + stderr_tail.
+        rcrash = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "fetch", "arguments": {"mode": "stderr_crash"}},
+            },
+            headers=headers,
+        )
+        body_crash = await rcrash.json()
+        assert body_crash["error"]["code"] == AUTH_REQUIRED_CODE
+        assert body_crash["error"]["data"]["auth_required"] is True
+        assert any("AADSTS50076" in line for line in body_crash["error"]["data"]["stderr_tail"])
+
+
+async def test_non_workiq_upstream_does_not_rewrite_errors_as_workiq_auth(tmp_path: Path) -> None:
+    script_path = tmp_path / "fake_generic_mcp.py"
+    script_path.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import sys
+
+            for raw in sys.stdin:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                msg = json.loads(raw)
+                req_id = msg.get("id")
+                method = msg.get("method")
+                if req_id is None:
+                    continue
+                if method == "initialize":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {"name": "generic-mcp", "version": "1.0.0"},
+                        },
+                    }
+                elif method == "tools/list":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"tools": [{"name": "ping_tool", "inputSchema": {"type": "object"}}]},
+                    }
+                else:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": "AADSTS530084 raw upstream error"}],
+                            "isError": True,
+                        },
+                    }
+                sys.stdout.write(json.dumps(resp) + "\\n")
+                sys.stdout.flush()
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+
+    supervisor = StdioMcpSupervisor(
+        command=sys.executable,
+        args=(str(script_path),),
+        request_timeout=5.0,
+        startup_timeout=5.0,
+    )
+    app = create_app(supervisor, auth_token=TEST_TOKEN, warm_start=True)
+    headers = _auth_headers({"MCP-Protocol-Version": PROTOCOL_2026})
+
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "ping_tool", "arguments": {}},
+            },
+            headers=headers,
+        )
+        body = await resp.json()
+        assert "result" in body
+        assert body["result"]["isError"] is True
+        health = await (await client.get("/health")).json()
+        assert not health.get("auth_required")

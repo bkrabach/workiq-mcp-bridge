@@ -1,6 +1,7 @@
 """Local loopback HTTP MCP bridge for @microsoft/workiq."""
 
 from workiq_mcp_bridge.bridge import (
+    AUTH_REQUIRED_CODE,
     DEFAULT_CACHE_SCOPE,
     DEFAULT_TTL_MS,
     DEFAULT_UPSTREAM_ARGS,
@@ -13,6 +14,7 @@ from workiq_mcp_bridge.bridge import (
     SUPPORTED_PROTOCOL_VERSIONS,
     McpHttpBridge,
     StdioMcpSupervisor,
+    UpstreamAuthRequiredError,
     UpstreamDisconnectedError,
     UpstreamError,
     UpstreamTimeoutError,
@@ -27,6 +29,7 @@ from workiq_mcp_bridge.server import (
 )
 
 __all__ = [
+    "AUTH_REQUIRED_CODE",
     "DEFAULT_CACHE_SCOPE",
     "DEFAULT_TTL_MS",
     "DEFAULT_UPSTREAM_ARGS",
@@ -39,6 +42,7 @@ __all__ = [
     "SERVER_VERSION",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "StdioMcpSupervisor",
+    "UpstreamAuthRequiredError",
     "UpstreamDisconnectedError",
     "UpstreamError",
     "UpstreamTimeoutError",
