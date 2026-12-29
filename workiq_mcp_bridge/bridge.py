@@ -21,7 +21,8 @@ from workiq_mcp_bridge.node_runtime import NodeRuntimeError, resolve_node_execut
 logger = logging.getLogger("workiq_mcp_bridge")
 
 SERVER_NAME = "workiq-mcp-bridge"
-SERVER_VERSION = "0.2.1"
+SERVER_VERSION = "0.2.2"
+UPSTREAM_TERMINATE_TIMEOUT = 1.0
 
 PROTOCOL_2026 = "2026-07-28"
 LEGACY_PROTOCOL_VERSIONS: tuple[str, ...] = (
@@ -655,7 +656,7 @@ class StdioMcpSupervisor:
                 except ProcessLookupError:
                     pass
                 try:
-                    await asyncio.wait_for(process.wait(), timeout=5.0)
+                    await asyncio.wait_for(process.wait(), timeout=UPSTREAM_TERMINATE_TIMEOUT)
                 except asyncio.TimeoutError:
                     try:
                         process.kill()

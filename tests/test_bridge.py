@@ -268,7 +268,7 @@ async def test_modern_2026_07_28_discover_list_call(bridge_env) -> None:
     assert discover_result["instructions"]
     assert discover_result["_meta"][META_SERVER_INFO] == {
         "name": "workiq-mcp-bridge",
-        "version": "0.2.1",
+        "version": "0.2.2",
     }
 
     # 2. tools/list via _meta protocolVersion (even without MCP-Protocol-Version header)
@@ -1321,5 +1321,66 @@ async def test_workiq_tools_call_timeout_hint_survives_tools_list_rehandshake(
         health_recovered = await (await client.get("/health")).json()
         assert health_recovered["upstream_ready"] is True
         assert "last_error" not in health_recovered
+
+
+@pytest.mark.asyncio
+async def test_close_kills_sigterm_ignoring_upstream_promptly(tmp_path: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("SIGTERM ignore behavior is POSIX-specific")
+
+    script_path = tmp_path / "ignore_sigterm_mcp.py"
+    script_path.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import signal
+            import sys
+
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+            for raw in sys.stdin:
+                msg = json.loads(raw)
+                req_id = msg.get("id")
+                method = msg.get("method")
+                if req_id is None:
+                    continue
+                if method == "initialize":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "stub", "version": "0.0.1"},
+                        },
+                    }
+                elif method == "tools/list":
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": []}}
+                else:
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+                sys.stdout.write(json.dumps(resp) + "\\n")
+                sys.stdout.flush()
+            while True:
+                signal.pause()
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+
+    supervisor = StdioMcpSupervisor(
+        command=sys.executable,
+        args=(str(script_path),),
+        startup_timeout=5.0,
+    )
+    await supervisor.start()
+    assert supervisor.is_ready is True
+
+    import time
+
+    started = time.monotonic()
+    await supervisor.close()
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0, f"expected prompt SIGKILL fallback, took {elapsed:.2f}s"
+
 
 
