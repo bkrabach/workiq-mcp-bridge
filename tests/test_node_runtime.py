@@ -829,3 +829,19 @@ def test_discovery_isolates_surrogate_exec_path_and_selects_next_candidate(
         )
         is None
     )
+
+    # Also verify a SubprocessError raised inside trust_checker during deduplication
+    # only skips that candidate and lets discovery select the next valid candidate.
+    def flaky_trust(path: str | os.PathLike[str]) -> bool:
+        raw = os.fspath(path)
+        if raw in {str(bad_cand), bad_resolved}:
+            raise subprocess.SubprocessError("trust helper failed")
+        return raw in {str(good_cand), good_resolved}
+
+    selected_after_dedupe_err = find_trusted_host_node(
+        candidate_paths=[bad_cand, good_cand],
+        trust_checker=flaky_trust,
+    )
+    assert selected_after_dedupe_err is not None
+    assert str(selected_after_dedupe_err.path) == good_resolved
+    assert selected_after_dedupe_err.version == (22, 0, 0)

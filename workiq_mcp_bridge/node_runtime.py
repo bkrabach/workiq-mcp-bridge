@@ -699,7 +699,7 @@ def _validate_and_resolve_trusted_path(
         if not resolved_str or not trust_checker(resolved_str):
             return None
         return resolved_str
-    except (OSError, ValueError, TypeError):
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         return None
 
 
