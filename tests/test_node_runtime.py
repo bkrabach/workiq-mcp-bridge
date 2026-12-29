@@ -773,3 +773,59 @@ def test_resolve_node_executable_behavior(tmp_path: Path) -> None:
     assert "old-cellar" not in missing_exc.value.remedy
     assert str(tmp_path) not in missing_exc.value.message
     assert str(tmp_path) not in missing_exc.value.remedy
+
+
+def test_discovery_isolates_surrogate_exec_path_and_selects_next_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unpaired Unicode surrogate in a candidate's execPath must not abort discovery."""
+    bad_cand = tmp_path / "bad-node"
+    good_cand = tmp_path / "good-node"
+    bad_cand.write_text("", encoding="utf-8")
+    good_cand.write_text("", encoding="utf-8")
+
+    bad_resolved = str(bad_cand.resolve())
+    good_resolved = str(good_cand.resolve())
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[0] == bad_resolved:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout='{"v":"v24.0.0","e":"/opt/bad-\\ud800/node"}',
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"v": "v22.0.0", "e": good_resolved}),
+            stderr="",
+        )
+
+    def strict_trust(path: str | os.PathLike[str]) -> bool:
+        raw = os.fspath(path)
+        raw.encode("utf-8")  # raises UnicodeEncodeError on unpaired surrogate
+        return raw in {str(bad_cand), bad_resolved, str(good_cand), good_resolved}
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    selected = find_trusted_host_node(
+        candidate_paths=[bad_cand, good_cand],
+        trust_checker=strict_trust,
+    )
+    assert selected is not None
+    assert str(selected.path) == good_resolved
+    assert selected.version == (22, 0, 0)
+
+    # Also verify _parse_probe_payload with default is_trusted_node_path returns None cleanly
+    # (never propagating UnicodeEncodeError from os.lstat/realpath on unpaired surrogates).
+    from workiq_mcp_bridge import node_runtime as nr
+
+    assert (
+        nr._parse_probe_payload(
+            '{"v":"v24.0.0","e":"/opt/bad-\\ud800/node"}',
+            min_major=22,
+            trust_checker=nr.is_trusted_node_path,
+        )
+        is None
+    )

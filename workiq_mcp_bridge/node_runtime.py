@@ -689,15 +689,18 @@ def _validate_and_resolve_trusted_path(
     trust_checker: Callable[[str | os.PathLike[str]], bool],
 ) -> str | None:
     """Trust-check and resolve once; never return an unvalidated resolved path."""
-    if trust_checker is is_trusted_node_path:
-        return _resolve_trusted_node_path(path)
-    raw_str = os.fspath(path)
-    if not raw_str or "\x00" in raw_str or not trust_checker(path):
+    try:
+        if trust_checker is is_trusted_node_path:
+            return _resolve_trusted_node_path(path)
+        raw_str = os.fspath(path)
+        if not raw_str or "\x00" in raw_str or not trust_checker(path):
+            return None
+        resolved_str = _safe_realpath(raw_str, os.path.realpath)
+        if not resolved_str or not trust_checker(resolved_str):
+            return None
+        return resolved_str
+    except (OSError, ValueError, TypeError):
         return None
-    resolved_str = _safe_realpath(raw_str, os.path.realpath)
-    if not resolved_str or not trust_checker(resolved_str):
-        return None
-    return resolved_str
 
 
 def _parse_probe_payload(
@@ -820,18 +823,25 @@ def find_trusted_host_node(
 
     valid: list[NodeProbeResult] = []
     for candidate in candidates:
-        result = (
-            probe_fn(candidate)
-            if probe_fn is not None
-            else probe_node_executable(
-                candidate,
-                min_major=min_major,
-                timeout=probe_timeout,
-                trust_checker=trust_checker,
+        try:
+            result = (
+                probe_fn(candidate)
+                if probe_fn is not None
+                else probe_node_executable(
+                    candidate,
+                    min_major=min_major,
+                    timeout=probe_timeout,
+                    trust_checker=trust_checker,
+                )
             )
-        )
-        if result is not None and result.version[0] >= min_major and trust_checker(result.path):
-            valid.append(result)
+            if (
+                result is not None
+                and result.version[0] >= min_major
+                and trust_checker(result.path)
+            ):
+                valid.append(result)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            continue
 
     return max(valid, key=lambda item: item.version) if valid else None
 
