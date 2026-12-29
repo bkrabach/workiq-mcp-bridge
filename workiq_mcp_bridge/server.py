@@ -11,10 +11,11 @@ from pathlib import Path
 
 from aiohttp import web
 
-from workiq_mcp_bridge.bridge import McpHttpBridge, StdioMcpSupervisor
+from workiq_mcp_bridge.bridge import McpHttpBridge, StdioMcpSupervisor, _log_token
 from workiq_mcp_bridge.tokens import (
     READ_ONLY_TOOLS_PRESET,
     TOKENS_ENV_VAR,
+    TOKENS_FILE_ENV_VAR,
     TokenSpec,
     format_token_scopes_summary,
     generate_token_file,
@@ -43,6 +44,7 @@ __all__ = [
     "READ_ONLY_TOOLS_PRESET",
     "SUPERVISOR_KEY",
     "TOKENS_ENV_VAR",
+    "TOKENS_FILE_ENV_VAR",
     "TokenSpec",
     "create_app",
     "ensure_loopback_host",
@@ -162,6 +164,9 @@ def create_app(
         combined.extend(tokens)
 
     resolved_tokens = validate_token_specs(combined)
+    token_env_vars = [spec.source_env for spec in resolved_tokens if spec.source_env]
+    if token_env_vars:
+        supervisor.add_stripped_env_vars(token_env_vars)
     encoded_tokens = tuple((spec, spec.token.encode("utf-8")) for spec in resolved_tokens)
     scoped_tokens_count = sum(1 for spec in resolved_tokens if spec.is_scoped)
 
@@ -215,9 +220,9 @@ def create_app(
             caller_name=caller.name,
         )
         logger.info(
-            "POST /mcp caller=%s method=%s status=%d",
-            caller.name,
-            method_name,
+            "POST /mcp caller=%r method=%r status=%d",
+            _log_token(caller.name),
+            _log_token(method_name),
             result.status,
         )
 
@@ -294,16 +299,19 @@ def run_server(
         allow_non_loopback=allow_non_loopback,
         tokens=collected,
     )
+    token_env_vars = sorted({spec.source_env for spec in validated_tokens if spec.source_env})
     supervisor = StdioMcpSupervisor(
         command=command,
         args=args,
         request_timeout=timeout,
+        strip_env_vars=token_env_vars,
     )
     app = create_app(supervisor, tokens=validated_tokens, warm_start=warm_start)
     scope_notice = format_token_scopes_summary(validated_tokens)
     if allow_non_loopback or not is_loopback_host(safe_host):
         logger.warning(
-            "Non-loopback bind active on http://%s:%d/mcp with %d authenticated token(s): %s",
+            "Non-loopback bind active on http://%s:%d/mcp with %d authenticated token(s): %s "
+            "(plaintext HTTP — only expose over Tailscale or behind a TLS-terminating reverse proxy)",
             safe_host,
             port,
             len(validated_tokens),

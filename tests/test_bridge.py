@@ -26,7 +26,11 @@ from workiq_mcp_bridge.bridge import (
     decode_mcp_header_value,
 )
 from workiq_mcp_bridge.cli import main as cli_main
-from workiq_mcp_bridge.server import create_app, ensure_loopback_host, generate_token_file
+from workiq_mcp_bridge.server import (
+    create_app,
+    ensure_loopback_host,
+    generate_token_file,
+)
 
 TEST_TOKEN = "0123456789abcdef" * 4
 
@@ -181,7 +185,7 @@ def test_loopback_host_guard() -> None:
 
 def test_decode_mcp_header_value() -> None:
     assert decode_mcp_header_value("fetch") == "fetch"
-    encoded = base64.b64encode("fetch".encode("utf-8")).decode("ascii")
+    encoded = base64.b64encode(b"fetch").decode("ascii")
     assert decode_mcp_header_value(f"=?base64?{encoded}?=") == "fetch"
     assert decode_mcp_header_value(f"=?utf-8?b?{encoded}?=") == "fetch"
     with pytest.raises(ValueError):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sys
 import textwrap
 from pathlib import Path
@@ -145,10 +146,12 @@ SCHEMA_DROP_UPSTREAM_SCRIPT = textwrap.dedent(
 
     TOOLS = [
         {"name": "fetch", "description": "Read Graph", "inputSchema": {"type": "object"}},
+        {"name": "discover", "description": "Discover paths", "inputSchema": {"type": "object"}},
         {"name": "create_entity", "description": "Create item", "inputSchema": {"type": "object"}},
     ]
 
     spawn_index = bump("spawns")
+    tools_list_calls_this_spawn = 0
 
     for raw in sys.stdin:
         raw = raw.strip()
@@ -164,6 +167,10 @@ SCHEMA_DROP_UPSTREAM_SCRIPT = textwrap.dedent(
 
         if method == "initialize":
             bump("initialize")
+            if spawn_index in (state.get("fail_handshake_on_spawns") or []):
+                sys.stderr.write("simulated handshake crash\\n")
+                sys.stderr.flush()
+                os._exit(1)
             resp = {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -175,11 +182,24 @@ SCHEMA_DROP_UPSTREAM_SCRIPT = textwrap.dedent(
             }
         elif method == "tools/list":
             bump("tools/list")
+            tools_list_calls_this_spawn += 1
             drop_empty_on_spawn = state.get("drop_empty_on_spawn")
-            if state.get("always_empty_tools") or (
-                drop_empty_on_spawn is not None and spawn_index == drop_empty_on_spawn
+            if (
+                state.get("always_empty_tools")
+                or state.get("always_unknown_fetch")
+                or (drop_empty_on_spawn is not None and spawn_index == drop_empty_on_spawn)
             ):
                 tools_out = []
+            elif state.get("permanently_remove_fetch") and (
+                spawn_index >= 2 or tools_list_calls_this_spawn > 1
+            ):
+                tools_out = [t for t in TOOLS if t["name"] != "fetch"]
+            elif state.get("drop_fetch_after_handshake") and tools_list_calls_this_spawn > 1:
+                tools_out = [t for t in TOOLS if t["name"] != "fetch"]
+            elif state.get("drop_unknown_fetch_on_spawn") == spawn_index:
+                tools_out = [t for t in TOOLS if t["name"] != "fetch"]
+            elif state.get("drop_unknown_create_on_spawn") == spawn_index:
+                tools_out = [t for t in TOOLS if t["name"] != "create_entity"]
             else:
                 tools_out = TOOLS
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools_out}}
@@ -200,7 +220,32 @@ SCHEMA_DROP_UPSTREAM_SCRIPT = textwrap.dedent(
                     "id": req_id,
                     "error": {"code": -32602, "message": "Invalid params: missing required field 'url'"},
                 }
-            elif state.get("always_unknown_fetch") and tool_name == "fetch":
+            elif arguments.get("echo_unknown_tool"):
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": f"Invalid argument containing unknown tool '{tool_name}'",
+                    },
+                }
+            elif arguments.get("wrong_tool_name_error"):
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Unknown tool: 'some_other_tool'",
+                    },
+                }
+            elif (
+                (
+                    state.get("always_unknown_fetch")
+                    or state.get("drop_fetch_after_handshake")
+                    or state.get("permanently_remove_fetch")
+                )
+                and tool_name == "fetch"
+            ):
                 resp = {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -214,6 +259,15 @@ SCHEMA_DROP_UPSTREAM_SCRIPT = textwrap.dedent(
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {"code": -32602, "message": "Unknown tool: 'fetch'"},
+                }
+            elif (
+                state.get("drop_unknown_create_on_spawn") == spawn_index
+                and tool_name == "create_entity"
+            ):
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Unknown tool: 'create_entity'"},
                 }
             else:
                 resp = {
@@ -444,8 +498,8 @@ async def test_scoped_readonly_token_filters_list_and_blocks_writes(
 
         # Audit log recorded denials without ever leaking bearer secrets.
         all_logs = "\n".join(rec.getMessage() for rec in caplog.records)
-        assert "AUDIT denied tools/call: token=teams-reader tool=create_entity" in all_logs
-        assert "AUDIT denied tools/call: token=fetch-only tool=retrieve" in all_logs
+        assert "AUDIT denied tools/call: token='teams-reader' tool='create_entity'" in all_logs
+        assert "AUDIT denied tools/call: token='fetch-only' tool='retrieve'" in all_logs
         assert FULL_TOKEN not in all_logs
         assert READONLY_TOKEN not in all_logs
         assert CUSTOM_TOKEN not in all_logs
@@ -457,6 +511,8 @@ def test_tokens_config_loading_and_validation(
 ) -> None:
     secret_file = tmp_path / "reader.token"
     secret_file.write_text(READONLY_TOKEN + "\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(secret_file, 0o600)
     monkeypatch.setenv("WORKIQ_TEST_CUSTOM_TOKEN", CUSTOM_TOKEN)
 
     toml_path = tmp_path / "tokens.toml"
@@ -479,12 +535,15 @@ def test_tokens_config_loading_and_validation(
         ).strip(),
         encoding="utf-8",
     )
+    if os.name == "posix":
+        os.chmod(toml_path, 0o600)
 
     loaded = load_tokens_config(toml_path)
     by_name = {spec.name: spec for spec in loaded}
     assert by_name["admin"].allow_tools is None
     assert by_name["reader"].allow_tools == READ_ONLY_TOOLS_PRESET
     assert by_name["extended"].allow_tools == READ_ONLY_TOOLS_PRESET | {"call_function"}
+    assert by_name["extended"].source_env == "WORKIQ_TEST_CUSTOM_TOKEN"
 
     # TokenSpec repr and scope summary never leak secrets.
     summary = format_token_scopes_summary(loaded)
@@ -503,6 +562,8 @@ def test_tokens_config_loading_and_validation(
         ]
     }
     json_path.write_text(json.dumps(json_payload), encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(json_path, 0o600)
     json_loaded = load_tokens_config(json_path)
     assert len(json_loaded) == 2
     assert json_loaded[1].allow_tools == frozenset({"fetch", "discover"})
@@ -629,6 +690,8 @@ def test_non_loopback_authenticated_startup_logs_host_and_scopes_without_secrets
         ).strip(),
         encoding="utf-8",
     )
+    if os.name == "posix":
+        os.chmod(tokens_toml, 0o600)
 
     caplog.set_level(logging.INFO, logger="workiq_mcp_bridge")
     runner = CliRunner()
@@ -650,6 +713,8 @@ def test_non_loopback_authenticated_startup_logs_host_and_scopes_without_secrets
 
     logs = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "Non-loopback bind active on http://0.0.0.0:47999/mcp" in logs
+    assert "Tailscale" in logs
+    assert "TLS" in logs
     assert "admin=all" in logs
     assert "reader=read-only(7 tools)" in logs
     assert FULL_TOKEN not in logs
@@ -868,8 +933,8 @@ async def test_schema_drop_empty_tools_list_triggers_restart_and_recovers(
     app = create_app(supervisor, auth_token=FULL_TOKEN, warm_start=True)
 
     async with TestClient(TestServer(app)) as client:
-        # Initially 2 tools are known.
-        assert supervisor.tools_count == 2
+        # Initially 3 tools are known.
+        assert supervisor.tools_count == 3
 
         # Now spawn #1 drops tools/list to [].
         state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -877,11 +942,11 @@ async def test_schema_drop_empty_tools_list_triggers_restart_and_recovers(
         state_file.write_text(json.dumps(state), encoding="utf-8")
 
         tools = await supervisor.list_tools(refresh=True)
-        assert [t["name"] for t in tools] == ["fetch", "create_entity"]
+        assert [t["name"] for t in tools] == ["fetch", "discover", "create_entity"]
 
         health = await (await client.get("/health")).json()
         assert health["upstream_ready"] is True
-        assert health["tools_count"] == 2
+        assert health["tools_count"] == 3
         assert health["upstream_restarts"] == 1
         assert health["last_restart_reason"] == SCHEMA_DROP_EMPTY_TOOLS_REASON
 

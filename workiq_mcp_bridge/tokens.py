@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
+import stat
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger("workiq_mcp_bridge")
+
 TOKENS_ENV_VAR = "WORKIQ_BRIDGE_TOKENS"
+TOKENS_FILE_ENV_VAR = "WORKIQ_BRIDGE_TOKENS_FILE"
 
 READ_ONLY_TOOLS_PRESET: frozenset[str] = frozenset(
     {
@@ -39,6 +44,7 @@ class TokenSpec:
     name: str
     token: str = field(repr=False)
     allow_tools: frozenset[str] | None = None
+    source_env: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_scoped(self) -> bool:
@@ -93,23 +99,41 @@ def load_token_file(token_path: Path) -> str:
     path = Path(token_path).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"Token file not found: {path}")
+    if os.name == "posix":
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            logger.warning(
+                "Token file %s has overly permissive mode %04o; restrict permissions with `chmod 600`",
+                path,
+                mode,
+            )
     token = path.read_text(encoding="utf-8").strip()
     if not token:
         raise ValueError(f"Token file is empty: {path}")
     return token
 
 
+def _expand_allow_tools_items(items: Sequence[str]) -> frozenset[str] | None:
+    if not items:
+        return frozenset()
+    if len(items) == 1 and items[0].lower() in _UNRESTRICTED_KEYWORDS:
+        return None
+    expanded: set[str] = set()
+    for item in items:
+        lower = item.lower()
+        if lower in _UNRESTRICTED_KEYWORDS:
+            raise ValueError(f"allow_tools cannot mix '{item}' with specific tool names")
+        if lower in _PRESET_TOOLS:
+            expanded.update(_PRESET_TOOLS[lower])
+        else:
+            expanded.add(item)
+    return frozenset(expanded)
+
+
 def _parse_allow_tools_str(raw: str) -> frozenset[str] | None:
     stripped = raw.strip()
-    lower = stripped.lower()
-    if lower in _UNRESTRICTED_KEYWORDS:
-        return None
-    if lower in _PRESET_TOOLS:
-        return _PRESET_TOOLS[lower]
     parts = [part.strip() for part in stripped.split(",") if part.strip()]
-    if "*" in parts:
-        raise ValueError("allow_tools cannot mix '*' with specific tool names")
-    return frozenset(parts)
+    return _expand_allow_tools_items(parts)
 
 
 def _parse_allow_tools_seq(raw: Sequence[str]) -> frozenset[str] | None:
@@ -118,11 +142,7 @@ def _parse_allow_tools_seq(raw: Sequence[str]) -> frozenset[str] | None:
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("allow_tools entries must be non-empty strings")
         items.append(entry.strip())
-    if items == ["*"]:
-        return None
-    if "*" in items:
-        raise ValueError("allow_tools cannot mix '*' with specific tool names")
-    return frozenset(items)
+    return _expand_allow_tools_items(items)
 
 
 def _resolve_preset(preset: str) -> tuple[bool, frozenset[str] | None]:
@@ -177,7 +197,7 @@ def _resolve_secret_value(
     entry: Mapping[str, Any],
     *,
     base_dir: Path | None,
-) -> str:
+) -> tuple[str, str | None]:
     sources = [k for k in ("token", "token_file", "token_env") if entry.get(k) is not None]
     if len(sources) != 1:
         raise ValueError(
@@ -190,19 +210,19 @@ def _resolve_secret_value(
     value = raw.strip()
 
     if source == "token":
-        return value
+        return value, None
     if source == "token_file":
         candidate = Path(value).expanduser()
         if not candidate.is_absolute() and base_dir is not None:
             candidate = base_dir / candidate
-        return load_token_file(candidate)
+        return load_token_file(candidate), None
 
     env_val = os.environ.get(value, "").strip()
     if not env_val:
         raise ValueError(
             f"Token '{name}' environment variable '{value}' is not set or empty"
         )
-    return env_val
+    return env_val, value
 
 
 def _parse_single_token_entry(
@@ -217,12 +237,28 @@ def _parse_single_token_entry(
     if not isinstance(entry, Mapping):
         raise TypeError(f"Token '{clean_name}' definition must be a mapping")
 
-    secret = _resolve_secret_value(clean_name, entry, base_dir=base_dir)
+    secret, source_env = _resolve_secret_value(clean_name, entry, base_dir=base_dir)
     allow_tools = resolve_allow_tools(
         allow_tools=entry.get("allow_tools"),
         preset=entry.get("preset"),
     )
-    return TokenSpec(name=clean_name, token=secret, allow_tools=allow_tools)
+    return TokenSpec(
+        name=clean_name,
+        token=secret,
+        allow_tools=allow_tools,
+        source_env=source_env,
+    )
+
+
+def _config_has_inline_secrets(data: Any) -> bool:
+    raw_tokens = data.get("tokens") if isinstance(data, Mapping) and "tokens" in data else data
+    if isinstance(raw_tokens, Mapping):
+        entries = raw_tokens.values()
+    elif isinstance(raw_tokens, list):
+        entries = raw_tokens
+    else:
+        return False
+    return any(isinstance(entry, Mapping) and entry.get("token") is not None for entry in entries)
 
 
 def parse_tokens_config(
@@ -280,6 +316,15 @@ def load_tokens_config(config_path: Path) -> list[TokenSpec]:
                     f"Tokens config {path} must be valid JSON or TOML: {exc}"
                 ) from exc
 
+    if os.name == "posix" and _config_has_inline_secrets(data):
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            raise ValueError(
+                f"Refusing to load inline bearer secrets from overly permissive tokens config "
+                f"'{path}' (mode {mode:04o}); restrict permissions with `chmod 600 {path}` or "
+                "reference secrets via `token_file` / `token_env`."
+            )
+
     return parse_tokens_config(data, base_dir=path.parent)
 
 
@@ -317,7 +362,12 @@ def validate_token_specs(tokens: Sequence[TokenSpec]) -> tuple[TokenSpec, ...]:
         seen_names.add(clean_name)
         seen_secrets.add(clean_secret)
         validated.append(
-            TokenSpec(name=clean_name, token=clean_secret, allow_tools=spec.allow_tools)
+            TokenSpec(
+                name=clean_name,
+                token=clean_secret,
+                allow_tools=spec.allow_tools,
+                source_env=spec.source_env,
+            )
         )
     return tuple(validated)
 

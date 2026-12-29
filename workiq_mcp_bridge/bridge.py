@@ -17,6 +17,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from workiq_mcp_bridge.node_runtime import NodeRuntimeError, resolve_node_executable
+from workiq_mcp_bridge.tokens import (
+    READ_ONLY_TOOLS_PRESET,
+    TOKENS_ENV_VAR,
+    TOKENS_FILE_ENV_VAR,
+)
 
 logger = logging.getLogger("workiq_mcp_bridge")
 
@@ -87,35 +92,44 @@ _NODE_ERROR_CODES: frozenset[str] = frozenset({"node_missing", "node_broken"})
 
 SCHEMA_DROP_UNKNOWN_TOOL_REASON = "schema_drop_unknown_tool"
 SCHEMA_DROP_EMPTY_TOOLS_REASON = "schema_drop_empty_tools"
+DEFAULT_TOOLS_CACHE_TTL = 60.0
 DEFAULT_RESTART_BACKOFF_BASE = 1.0
 DEFAULT_RESTART_BACKOFF_MAX = 60.0
 DEFAULT_RESTART_MAX_CONSECUTIVE = 5
 
-_CORE_WORKIQ_TOOLS: frozenset[str] = frozenset(
-    {
-        "discover",
-        "search_paths",
-        "get_schema",
-        "fetch",
-        "retrieve",
-        "call_function",
-        "fetch_blob",
-        "list_agents",
-        "create_entity",
-        "update_entity",
-        "delete_entity",
-        "do_action",
-    }
-)
+RETRY_SAFE_TOOLS: frozenset[str] = READ_ONLY_TOOLS_PRESET
+
 _UNKNOWN_TOOL_RE = re.compile(
     r"(?:\bunknown\s+tool\b|\btool\b[^.\n]{0,80}\bnot\s+found\b|\bno\s+such\s+tool\b)",
     re.IGNORECASE,
 )
 
 
-def is_unknown_tool_error(code: int, message: str) -> bool:
+def _log_token(value: Any, *, max_len: int = 128) -> str:
+    """Return a bounded string suitable for ``%r`` audit/request logging."""
+    text = value if isinstance(value, str) else str(value)
+    return text[:max_len]
+
+
+def is_unknown_tool_error(
+    code: int,
+    message: str,
+    *,
+    tool_name: str | None = None,
+) -> bool:
     """Return True when a JSON-RPC error indicates an unregistered/unknown tool."""
-    return code == -32602 and bool(_UNKNOWN_TOOL_RE.search(message or ""))
+    if code != -32602:
+        return False
+    text = message or ""
+    if not _UNKNOWN_TOOL_RE.search(text):
+        return False
+    if tool_name is not None:
+        if not tool_name:
+            return False
+        pattern = rf"(?<![A-Za-z0-9_-]){re.escape(tool_name)}(?![A-Za-z0-9_-])"
+        if not re.search(pattern, text, re.IGNORECASE):
+            return False
+    return True
 
 
 def _safe_lexists(path: str) -> bool:
@@ -284,7 +298,7 @@ def decode_mcp_header_value(raw: str) -> str:
         try:
             decoded = base64.b64decode(payload, validate=True)
             return decoded.decode("utf-8")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise ValueError("Invalid base64/UTF-8 MCP header value") from exc
     return value
 
@@ -294,7 +308,7 @@ class StdioMcpSupervisor:
 
     - Performs legacy ``initialize`` (``2025-06-18``) + ``notifications/initialized``
       once per child lifetime.
-    - Caches ``tools/list`` until restart.
+    - Caches ``tools/list`` with a bounded TTL until expiry or restart.
     - Serializes all requests with an ``asyncio.Lock`` and bounded timeouts.
     - Never auto-replays an in-flight request if the upstream disconnects; instead
       marks disconnected, rejects the call, and restarts lazily on the next request.
@@ -308,7 +322,9 @@ class StdioMcpSupervisor:
         request_timeout: float = 120.0,
         startup_timeout: float = 30.0,
         env: Mapping[str, str] | None = None,
+        strip_env_vars: Sequence[str] | None = None,
         node_error_cooldown: float = 2.0,
+        tools_cache_ttl: float = DEFAULT_TOOLS_CACHE_TTL,
         restart_backoff_base: float = DEFAULT_RESTART_BACKOFF_BASE,
         restart_backoff_max: float = DEFAULT_RESTART_BACKOFF_MAX,
         restart_max_consecutive: int = DEFAULT_RESTART_MAX_CONSECUTIVE,
@@ -318,7 +334,11 @@ class StdioMcpSupervisor:
         self.request_timeout = float(request_timeout)
         self.startup_timeout = float(startup_timeout)
         self._env = dict(env) if env is not None else None
+        self._strip_env_vars: set[str] = {TOKENS_ENV_VAR, TOKENS_FILE_ENV_VAR}
+        if strip_env_vars:
+            self.add_stripped_env_vars(strip_env_vars)
         self._node_error_cooldown = max(0.0, float(node_error_cooldown))
+        self._tools_cache_ttl = max(0.0, float(tools_cache_ttl))
         self._restart_backoff_base = max(0.0, float(restart_backoff_base))
         self._restart_backoff_max = max(
             self._restart_backoff_base, float(restart_backoff_max)
@@ -332,6 +352,7 @@ class StdioMcpSupervisor:
         self._next_id = 1
         self._initialized = False
         self._tools_cache: list[dict[str, Any]] | None = None
+        self._tools_cache_fetched_at: float = 0.0
         self._known_tool_names: set[str] = set()
         self._upstream_instructions: str | None = None
         self._closed = False
@@ -349,7 +370,16 @@ class StdioMcpSupervisor:
         self._last_restart_reason: str | None = None
         self._consecutive_schema_restarts = 0
         self._next_schema_restart_at = 0.0
+        self._schema_recovery_decay_at = 0.0
         self._restart_circuit_open = False
+        self._degraded_schema_tools: set[str] = set()
+        self._degraded_empty_schema = False
+
+    def add_stripped_env_vars(self, env_vars: Sequence[str]) -> None:
+        """Register additional environment variable names to strip from child processes."""
+        for var in env_vars:
+            if isinstance(var, str) and var.strip():
+                self._strip_env_vars.add(var.strip())
 
     @property
     def is_ready(self) -> bool:
@@ -477,18 +507,70 @@ class StdioMcpSupervisor:
             if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]
         }
         if tool_names:
-            self._known_tool_names.update(tool_names)
+            # Replace known names with the fresh non-empty list so tools intentionally
+            # removed upstream do not trigger infinite restarts.
+            self._known_tool_names = set(tool_names)
             self._tools_cache = copy.deepcopy(tools)
+            self._tools_cache_fetched_at = time.monotonic()
         elif self._known_tool_names:
             # Previously exposed tools, now dropped to 0: avoid pinning an empty cache.
             self._tools_cache = None
+            self._tools_cache_fetched_at = 0.0
         else:
             self._tools_cache = []
+            self._tools_cache_fetched_at = time.monotonic()
+
+    def _cached_tool_names_locked(self) -> set[str]:
+        if not self._tools_cache:
+            return set()
+        return {
+            t["name"]
+            for t in self._tools_cache
+            if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]
+        }
+
+    def _is_tools_cache_fresh_locked(self) -> bool:
+        if self._tools_cache is None:
+            return False
+        if self._tools_cache_ttl <= 0.0:
+            return False
+        return (time.monotonic() - self._tools_cache_fetched_at) < self._tools_cache_ttl
 
     def _record_schema_healthy_locked(self) -> None:
         self._consecutive_schema_restarts = 0
         self._next_schema_restart_at = 0.0
+        self._schema_recovery_decay_at = 0.0
         self._restart_circuit_open = False
+        self._degraded_schema_tools.clear()
+        self._degraded_empty_schema = False
+
+    def _maybe_decay_schema_recovery_locked(self, now: float) -> None:
+        if (
+            self._consecutive_schema_restarts > 0
+            and self._restart_backoff_max > 0.0
+            and self._schema_recovery_decay_at > 0.0
+            and now >= self._schema_recovery_decay_at
+        ):
+            self._record_schema_healthy_locked()
+
+    def _advance_schema_backoff_locked(self, now: float) -> float:
+        self._consecutive_schema_restarts += 1
+        if self._consecutive_schema_restarts >= self._restart_max_consecutive:
+            self._restart_circuit_open = True
+            delay = self._restart_backoff_max
+        else:
+            self._restart_circuit_open = False
+            delay = min(
+                self._restart_backoff_base * (2 ** (self._consecutive_schema_restarts - 1)),
+                self._restart_backoff_max,
+            )
+        self._next_schema_restart_at = now + delay
+        self._schema_recovery_decay_at = (
+            self._next_schema_restart_at + self._restart_backoff_max
+            if self._restart_backoff_max > 0.0
+            else 0.0
+        )
+        return delay
 
     def _is_schema_drop_tool_error(self, tool_name: str, exc: UpstreamError) -> bool:
         if isinstance(
@@ -496,11 +578,9 @@ class StdioMcpSupervisor:
             (UpstreamDisconnectedError, UpstreamTimeoutError, UpstreamAuthRequiredError),
         ):
             return False
-        if not is_unknown_tool_error(exc.code, exc.message):
+        if not is_unknown_tool_error(exc.code, exc.message, tool_name=tool_name):
             return False
-        if tool_name in self._known_tool_names:
-            return True
-        return self._is_workiq and tool_name in _CORE_WORKIQ_TOOLS
+        return tool_name in self._known_tool_names
 
     async def _attempt_schema_recovery_locked(self, reason: str) -> bool:
         """Perform a bounded, single-flight upstream restart on schema drop.
@@ -512,6 +592,7 @@ class StdioMcpSupervisor:
             return False
 
         now = time.monotonic()
+        self._maybe_decay_schema_recovery_locked(now)
         if now < self._next_schema_restart_at:
             remaining = self._next_schema_restart_at - now
             logger.warning(
@@ -525,17 +606,7 @@ class StdioMcpSupervisor:
 
         self._upstream_restarts += 1
         self._last_restart_reason = reason
-        self._consecutive_schema_restarts += 1
-        if self._consecutive_schema_restarts >= self._restart_max_consecutive:
-            self._restart_circuit_open = True
-            delay = self._restart_backoff_max
-        else:
-            self._restart_circuit_open = False
-            delay = min(
-                self._restart_backoff_base * (2 ** (self._consecutive_schema_restarts - 1)),
-                self._restart_backoff_max,
-            )
-        self._next_schema_restart_at = now + delay
+        delay = self._advance_schema_backoff_locked(now)
 
         logger.warning(
             "Upstream schema drop detected (%s); restarting upstream "
@@ -557,10 +628,10 @@ class StdioMcpSupervisor:
             await self._ensure_ready_locked()
 
     async def list_tools(self, *, refresh: bool = False) -> list[dict[str, Any]]:
-        """Return the upstream tool list, using the per-process cache when valid."""
+        """Return the upstream tool list, refreshing when the bounded TTL expires."""
         async with self._lock:
             await self._ensure_ready_locked()
-            if self._tools_cache is None or refresh:
+            if refresh or not self._is_tools_cache_fresh_locked():
                 result = await self._raw_request_locked(
                     "tools/list",
                     {},
@@ -570,18 +641,67 @@ class StdioMcpSupervisor:
                 if not isinstance(tools, list):
                     raise UpstreamError(-32603, "Upstream tools/list returned invalid payload")
                 if not tools and self._known_tool_names:
+                    self._degraded_empty_schema = True
                     restarted = await self._attempt_schema_recovery_locked(
                         SCHEMA_DROP_EMPTY_TOOLS_REASON
                     )
                     if restarted and self._tools_cache:
-                        self._record_schema_healthy_locked()
+                        self._degraded_empty_schema = False
+                        if not self._degraded_schema_tools:
+                            self._record_schema_healthy_locked()
                         return copy.deepcopy(self._tools_cache)
                     self._tools_cache = None
-                    return []
+                    self._tools_cache_fetched_at = 0.0
+                    self._record_error(
+                        code=-32000,
+                        message="Upstream MCP tool schema dropped to empty and did not recover.",
+                        kind=SCHEMA_DROP_EMPTY_TOOLS_REASON,
+                    )
+                    raise UpstreamError(
+                        -32000,
+                        "Upstream MCP tool schema dropped to empty and did not recover",
+                    )
                 self._record_tools_cache_locked(tools)
                 if tools:
-                    self._record_schema_healthy_locked()
+                    self._degraded_empty_schema = False
+                    if not self._degraded_schema_tools:
+                        self._record_schema_healthy_locked()
             return copy.deepcopy(self._tools_cache or [])
+
+    async def _probe_tool_present_locked(
+        self,
+        name: str,
+        original_exc: UpstreamError,
+    ) -> bool:
+        """Probe live upstream ``tools/list`` to verify whether ``name`` disappeared."""
+        try:
+            probe_result = await self._raw_request_locked(
+                "tools/list",
+                {},
+                timeout=self.request_timeout,
+            )
+        except (
+            UpstreamDisconnectedError,
+            UpstreamTimeoutError,
+            UpstreamAuthRequiredError,
+        ):
+            raise
+        except UpstreamError:
+            raise original_exc from None
+
+        probe_tools = probe_result.get("tools", [])
+        if not isinstance(probe_tools, list):
+            raise original_exc from None
+
+        probe_names = {
+            t["name"]
+            for t in probe_tools
+            if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]
+        }
+        if name in probe_names:
+            self._record_tools_cache_locked(probe_tools)
+            return True
+        return False
 
     async def call_tool(
         self,
@@ -590,9 +710,11 @@ class StdioMcpSupervisor:
     ) -> dict[str, Any]:
         """Proxy ``tools/call`` to upstream without replaying on mid-call crash.
 
-        If upstream replies with JSON-RPC ``-32602`` reporting an unknown tool for
-        a previously known (or core WorkIQ) tool, perform a bounded single-flight
-        restart and retry the call once.
+        If upstream replies with JSON-RPC ``-32602`` naming the requested tool as
+        unknown for a previously known tool, verify absence via a live ``tools/list``
+        probe before performing a bounded single-flight restart. After restart,
+        automatically retry ONLY explicitly retry-safe read-only tools that appear in
+        the fresh ``tools/list``; mutating tools are never replayed.
         """
         async with self._lock:
             await self._ensure_ready_locked()
@@ -609,21 +731,37 @@ class StdioMcpSupervisor:
             except UpstreamError as exc:
                 if not self._is_schema_drop_tool_error(name, exc):
                     raise
+                if await self._probe_tool_present_locked(name, exc):
+                    raise
+
+                self._degraded_schema_tools.add(name)
                 restarted = await self._attempt_schema_recovery_locked(
                     SCHEMA_DROP_UNKNOWN_TOOL_REASON
                 )
                 if not restarted:
                     raise
+
+                fresh_names = self._cached_tool_names_locked()
+                if name not in fresh_names or name not in RETRY_SAFE_TOOLS:
+                    raise
+
                 result = await self._raw_request_locked(
                     "tools/call",
                     params,
                     timeout=self.request_timeout,
                 )
+
             if self._is_workiq:
                 auth_issue = detect_workiq_result_auth_issue(result)
                 if auth_issue is not None:
                     raise self._build_workiq_auth_error(auth_issue)
-            self._record_schema_healthy_locked()
+
+            if name in self._degraded_schema_tools:
+                self._degraded_schema_tools.discard(name)
+                if not self._degraded_schema_tools and not self._degraded_empty_schema:
+                    self._record_schema_healthy_locked()
+            else:
+                self._maybe_decay_schema_recovery_locked(time.monotonic())
             self._clear_error()
             return copy.deepcopy(result)
 
@@ -638,7 +776,29 @@ class StdioMcpSupervisor:
             raise UpstreamDisconnectedError(-32000, "Bridge is shutting down")
         if self.is_ready:
             return
-        await self._spawn_and_handshake_locked()
+        now = time.monotonic()
+        if self._consecutive_schema_restarts > 0 and now < self._next_schema_restart_at:
+            remaining = self._next_schema_restart_at - now
+            logger.warning(
+                "Upstream recovery in cooldown after failed handshake "
+                "(%.2fs remaining, consecutive=%d); skipping respawn",
+                remaining,
+                self._consecutive_schema_restarts,
+            )
+            raise UpstreamDisconnectedError(
+                -32000,
+                f"Upstream MCP recovery in cooldown ({remaining:.1f}s remaining)",
+                data={"retry_after_seconds": round(remaining, 2)},
+            )
+        retrying_recovery = self._consecutive_schema_restarts > 0
+        if retrying_recovery:
+            self._upstream_restarts += 1
+        try:
+            await self._spawn_and_handshake_locked()
+        except Exception:
+            if retrying_recovery and self._restart_max_consecutive > 0:
+                self._advance_schema_backoff_locked(time.monotonic())
+            raise
 
     def _record_node_resolution_failure(self, exc: NodeRuntimeError) -> UpstreamDisconnectedError:
         self._node_source = "missing" if exc.code == "node_missing" else "broken"
@@ -716,12 +876,23 @@ class StdioMcpSupervisor:
             )
         return selection.path
 
-    async def _spawn_and_handshake_locked(self) -> None:
-        await self._disconnect_locked()
-        self._stderr_lines.clear()
+    def _build_child_env(self) -> dict[str, str]:
         env = dict(os.environ)
         if self._env is not None:
             env.update(self._env)
+        if os.name == "nt":
+            strip_upper = {name.upper() for name in self._strip_env_vars}
+            for key in [k for k in env if k.upper() in strip_upper]:
+                env.pop(key, None)
+        else:
+            for key in self._strip_env_vars:
+                env.pop(key, None)
+        return env
+
+    async def _spawn_and_handshake_locked(self) -> None:
+        await self._disconnect_locked()
+        self._stderr_lines.clear()
+        env = self._build_child_env()
 
         spawn_command = await self._resolve_spawn_command_locked()
 
@@ -805,12 +976,13 @@ class StdioMcpSupervisor:
                 self._stderr_lines.append(cleaned)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Stderr drain stopped: %s", exc)
 
     async def _disconnect_locked(self) -> None:
         self._initialized = False
         self._tools_cache = None
+        self._tools_cache_fetched_at = 0.0
 
         process = self._process
         self._process = None
@@ -823,15 +995,15 @@ class StdioMcpSupervisor:
                 try:
                     if process.stdin is not None and not process.stdin.is_closing():
                         process.stdin.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Ignoring error closing upstream stdin: %s", exc)
                 try:
                     process.terminate()
                 except ProcessLookupError:
                     pass
                 try:
                     await asyncio.wait_for(process.wait(), timeout=UPSTREAM_TERMINATE_TIMEOUT)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     try:
                         process.kill()
                     except ProcessLookupError:
@@ -840,8 +1012,8 @@ class StdioMcpSupervisor:
             else:
                 try:
                     await process.wait()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Ignoring error waiting on exited upstream process: %s", exc)
 
         if stderr_task is not None and not stderr_task.done():
             stderr_task.cancel()
@@ -985,7 +1157,7 @@ class StdioMcpSupervisor:
                 await self._raise_timeout_locked(method, timeout)
             try:
                 line = await asyncio.wait_for(process.stdout.readline(), timeout=remaining)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 await self._raise_timeout_locked(method, timeout)
             except ValueError as exc:
                 # StreamReader line limit exceeded.
@@ -1149,9 +1321,9 @@ class McpHttpBridge:
         if allowed_tools is None or tool_name in allowed_tools:
             return None
         logger.warning(
-            "AUDIT denied tools/call: token=%s tool=%s reason=tool_not_in_scope",
-            caller_name or "unknown",
-            tool_name,
+            "AUDIT denied tools/call: token=%r tool=%r reason=tool_not_in_scope",
+            _log_token(caller_name or "unknown"),
+            _log_token(tool_name),
         )
         return self._error_response(
             req_id,
@@ -1159,6 +1331,59 @@ class McpHttpBridge:
             f"Permission denied: tool '{tool_name}' is not allowed for this token scope",
             data={"reason": "tool_not_allowed", "tool": tool_name},
             extra_headers=resp_headers,
+        )
+
+    def _upstream_error_response(
+        self,
+        req_id: Any,
+        exc: UpstreamError,
+        *,
+        allowed_tools: frozenset[str] | None,
+        resp_headers: dict[str, str],
+    ) -> HttpRpcResult:
+        if allowed_tools is None:
+            return self._error_response(
+                req_id, exc.code, exc.message, data=exc.data, extra_headers=resp_headers
+            )
+
+        message = exc.message
+        data: Any = exc.data
+        account = self.supervisor._workiq_account
+
+        if isinstance(data, dict):
+            clean_data = dict(data)
+            clean_data.pop("stderr_tail", None)
+            remedy_val = clean_data.get("remedy")
+            if (
+                clean_data.get("auth_required")
+                or clean_data.get("auth_suspected")
+                or (
+                    isinstance(remedy_val, str)
+                    and ("--account" in remedy_val or (account and account in remedy_val))
+                )
+            ):
+                clean_data.pop("remedy", None)
+            data = clean_data or None
+
+        if isinstance(exc, UpstreamAuthRequiredError):
+            detail = exc.data.get("detail") if isinstance(exc.data, dict) else None
+            message = (
+                f"WorkIQ re-authentication required: {detail}"
+                if isinstance(detail, str) and detail
+                else "WorkIQ re-authentication required."
+            )
+        elif isinstance(exc, UpstreamTimeoutError) and isinstance(exc.data, dict):
+            remedy_raw = exc.data.get("remedy")
+            if isinstance(remedy_raw, str) and remedy_raw and remedy_raw in message:
+                message = message.replace(f" {remedy_raw}", "").replace(remedy_raw, "").strip()
+        elif isinstance(exc, UpstreamDisconnectedError) and " (stderr: " in message:
+            message = message.split(" (stderr: ", 1)[0]
+
+        if account and account in message:
+            message = message.replace(account, "<redacted>")
+
+        return self._error_response(
+            req_id, exc.code, message, data=data, extra_headers=resp_headers
         )
 
     async def handle_request(
@@ -1326,8 +1551,8 @@ class McpHttpBridge:
         try:
             upstream_result = await self.supervisor.call_tool(tool_name, arguments or {})
         except UpstreamError as exc:
-            return self._error_response(
-                req_id, exc.code, exc.message, data=exc.data, extra_headers=resp_headers
+            return self._upstream_error_response(
+                req_id, exc, allowed_tools=allowed_tools, resp_headers=resp_headers
             )
         if modern:
             result = dict(upstream_result)
@@ -1376,8 +1601,8 @@ class McpHttpBridge:
             try:
                 tools = await self.supervisor.list_tools()
             except UpstreamError as exc:
-                return self._error_response(
-                    req_id, exc.code, exc.message, data=exc.data, extra_headers=resp_headers
+                return self._upstream_error_response(
+                    req_id, exc, allowed_tools=allowed_tools, resp_headers=resp_headers
                 )
             scoped_tools = self._filter_tools(tools, allowed_tools)
             return self._result_response(
@@ -1446,8 +1671,8 @@ class McpHttpBridge:
             try:
                 tools = await self.supervisor.list_tools()
             except UpstreamError as exc:
-                return self._error_response(
-                    req_id, exc.code, exc.message, data=exc.data, extra_headers=resp_headers
+                return self._upstream_error_response(
+                    req_id, exc, allowed_tools=allowed_tools, resp_headers=resp_headers
                 )
             scoped_tools = self._filter_tools(tools, allowed_tools)
             return self._result_response(req_id, {"tools": scoped_tools}, extra_headers=resp_headers)

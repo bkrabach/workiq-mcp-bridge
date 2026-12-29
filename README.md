@@ -62,9 +62,11 @@ allow_tools = ["fetch", "retrieve"]
 ```
 
 - `tools/list` filters visible tools to the caller's allowed set.
-- `tools/call` rejects disallowed tools with JSON-RPC `-32602` (`Permission denied`) and writes an audit log entry without forwarding to upstream.
-- Binding a non-loopback address (`--allow-non-loopback`) requires at least one configured bearer token and fails closed otherwise.
+- `tools/call` rejects disallowed tools with JSON-RPC `-32602` (`Permission denied`) and writes a sanitized audit log entry without forwarding to upstream.
+- Scoped callers receive sanitized upstream errors without `stderr_tail` or account-bearing operator remedies.
+- On POSIX, a `--tokens-file` containing inline `token` secrets must be mode `0600` (group/world-readable files are refused); prefer `token_file` or `token_env` references. Bridge token environment variables (`WORKIQ_BRIDGE_TOKENS`, `WORKIQ_BRIDGE_TOKENS_FILE`, and any configured `token_env` names) are stripped from the supervised upstream child environment.
+- Binding a non-loopback address (`--allow-non-loopback`) requires at least one configured bearer token and fails closed otherwise. **Transport security note:** this bridge serves plaintext HTTP, so only expose a non-loopback bind over an encrypted private network (such as Tailscale) or behind a TLS-terminating reverse proxy.
 
 ## Upstream Schema-Drop Auto-Recovery
 
-If the supervised upstream drops its registered tool schema (e.g. returning `-32602 Unknown tool` for a previously known or core WorkIQ tool, or `tools/list` dropping to `0` tools after previously being ready), `StdioMcpSupervisor` performs a clean single-flight restart with bounded exponential backoff and a circuit breaker. `/health` exposes safe counters (`upstream_restarts`, `last_restart_reason`, `scoped_tokens_count`) without leaking secrets or local paths.
+If the supervised upstream drops its registered tool schema (e.g. returning `-32602 Unknown tool` for a previously known tool whose absence is confirmed via a live `tools/list` probe, or `tools/list` dropping to `0` tools after previously being ready), `StdioMcpSupervisor` performs a clean single-flight restart with bounded exponential backoff and a circuit breaker. After recovery, only explicitly retry-safe read-only tools present in the refreshed `tools/list` are automatically retried once; mutating tools are never replayed. `/health` exposes safe counters (`upstream_restarts`, `last_restart_reason`, `scoped_tokens_count`) without leaking secrets or local paths.
