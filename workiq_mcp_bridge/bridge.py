@@ -16,10 +16,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from workiq_mcp_bridge.node_runtime import NodeRuntimeError, resolve_node_executable
+
 logger = logging.getLogger("workiq_mcp_bridge")
 
 SERVER_NAME = "workiq-mcp-bridge"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.2.1"
 
 PROTOCOL_2026 = "2026-07-28"
 LEGACY_PROTOCOL_VERSIONS: tuple[str, ...] = (
@@ -71,6 +73,23 @@ _ENCODED_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 _MODERN_ONLY_RESULT_KEYS = ("resultType", "ttlMs", "cacheScope")
+_HEALTH_LAST_ERROR_FIELDS: tuple[str, ...] = (
+    "code",
+    "error_code",
+    "kind",
+    "auth_required",
+    "message",
+    "remedy",
+    "timestamp",
+)
+_NODE_ERROR_CODES: frozenset[str] = frozenset({"node_missing", "node_broken"})
+
+
+def _safe_lexists(path: str) -> bool:
+    try:
+        return os.path.lexists(path)
+    except (OSError, ValueError):
+        return False
 
 
 class UpstreamError(Exception):
@@ -256,12 +275,14 @@ class StdioMcpSupervisor:
         request_timeout: float = 120.0,
         startup_timeout: float = 30.0,
         env: Mapping[str, str] | None = None,
+        node_error_cooldown: float = 2.0,
     ) -> None:
         self.command = command
         self.args = tuple(args)
         self.request_timeout = float(request_timeout)
         self.startup_timeout = float(startup_timeout)
         self._env = dict(env) if env is not None else None
+        self._node_error_cooldown = max(0.0, float(node_error_cooldown))
 
         self._lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
@@ -276,6 +297,12 @@ class StdioMcpSupervisor:
         self._workiq_account = extract_workiq_account(args) if self._is_workiq else None
         self._auth_required = False
         self._last_error: dict[str, Any] | None = None
+        self._node_source: str | None = None
+        self._node_fallback = False
+        self._node_version: str | None = None
+        self._last_node_error: NodeRuntimeError | None = None
+        self._last_node_command_existed = False
+        self._node_retry_after = 0.0
 
     @property
     def is_ready(self) -> bool:
@@ -306,6 +333,8 @@ class StdioMcpSupervisor:
         message: str,
         auth_required: bool = False,
         remedy: str | None = None,
+        error_code: str | None = None,
+        kind: str | None = None,
     ) -> dict[str, Any]:
         if auth_required:
             self._auth_required = True
@@ -313,13 +342,14 @@ class StdioMcpSupervisor:
             "code": code,
             "message": message[:400],
             "auth_required": auth_required,
-            "at": round(time.time(), 3),
+            "timestamp": round(time.time(), 3),
         }
+        if error_code:
+            entry["error_code"] = error_code
+        if kind:
+            entry["kind"] = kind
         if remedy:
             entry["remedy"] = remedy
-        tail = self._stderr_tail(5)
-        if tail:
-            entry["stderr_tail"] = tail
         self._last_error = entry
         return entry
 
@@ -328,36 +358,51 @@ class StdioMcpSupervisor:
         self._last_error = None
 
     def _build_workiq_auth_error(self, detail: str) -> UpstreamAuthRequiredError:
+        tail = self._stderr_tail(5)
         remedy = workiq_reauth_remedy(self._workiq_account)
+        safe_remedy = workiq_reauth_remedy(None)
         message = f"WorkIQ re-authentication required: {detail}. {remedy}"
-        err_record = self._record_error(
+        self._record_error(
             code=AUTH_REQUIRED_CODE,
-            message=message,
+            message="WorkIQ re-authentication required.",
             auth_required=True,
-            remedy=remedy,
+            remedy=safe_remedy,
+            kind="auth_required",
         )
         logger.error("WorkIQ re-authentication required: %s", detail)
+        if tail:
+            logger.error("WorkIQ auth stderr tail: %s", " | ".join(tail))
         data: dict[str, Any] = {
             "auth_required": True,
             "detail": detail,
             "remedy": remedy,
         }
-        if "stderr_tail" in err_record:
-            data["stderr_tail"] = err_record["stderr_tail"]
+        if tail:
+            data["stderr_tail"] = tail
         return UpstreamAuthRequiredError(AUTH_REQUIRED_CODE, message, data=data)
 
     def health_snapshot(self) -> dict[str, Any]:
-        """Return safe, unauthenticated health metadata (never includes secrets/data)."""
+        """Return safe, unauthenticated health metadata (never includes secrets/data/paths)."""
         snapshot: dict[str, Any] = {
             "status": "ok",
             "upstream_ready": self.is_ready,
             "tools_count": self.tools_count,
             "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
         }
+        if self._node_source is not None:
+            snapshot["node_source"] = self._node_source
+        if self._node_fallback:
+            snapshot["node_fallback"] = True
+        if self._node_version is not None:
+            snapshot["node_version"] = self._node_version
         if self._auth_required:
             snapshot["auth_required"] = True
         if self._last_error is not None:
-            snapshot["last_error"] = copy.deepcopy(self._last_error)
+            snapshot["last_error"] = {
+                key: copy.deepcopy(self._last_error[key])
+                for key in _HEALTH_LAST_ERROR_FIELDS
+                if key in self._last_error
+            }
         return snapshot
 
     async def start(self) -> None:
@@ -420,16 +465,95 @@ class StdioMcpSupervisor:
             return
         await self._spawn_and_handshake_locked()
 
+    def _record_node_resolution_failure(self, exc: NodeRuntimeError) -> UpstreamDisconnectedError:
+        self._node_source = "missing" if exc.code == "node_missing" else "broken"
+        self._node_fallback = False
+        self._node_version = None
+        self._last_node_error = exc
+        self._last_node_command_existed = _safe_lexists(self.command)
+        self._node_retry_after = time.monotonic() + self._node_error_cooldown
+        self._record_error(
+            code=-32000,
+            message=exc.message,
+            auth_required=False,
+            remedy=exc.remedy,
+            error_code=exc.code,
+            kind="node_runtime",
+        )
+        return UpstreamDisconnectedError(
+            -32000,
+            exc.message,
+            data={"error_code": exc.code, "remedy": exc.remedy},
+        )
+
+    async def _resolve_spawn_command_locked(self) -> str:
+        now = time.monotonic()
+        if (
+            self._last_node_error is not None
+            and now < self._node_retry_after
+            and _safe_lexists(self.command) == self._last_node_command_existed
+        ):
+            exc = self._last_node_error
+            raise UpstreamDisconnectedError(
+                -32000,
+                exc.message,
+                data={"error_code": exc.code, "remedy": exc.remedy},
+            ) from exc
+
+        try:
+            selection = await asyncio.to_thread(
+                resolve_node_executable,
+                self.command,
+                allow_path=False,
+            )
+        except NodeRuntimeError as exc:
+            logger.error("Node.js runtime resolution failed (%s): %s", exc.code, exc.message)
+            raise self._record_node_resolution_failure(exc) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error resolving Node.js runtime")
+            safe_exc = NodeRuntimeError(
+                "node_broken",
+                "Failed to resolve configured Node.js runtime.",
+                remedy=(
+                    "Verify the configured Node.js executable and permissions, "
+                    "or install Node.js 22 LTS or newer."
+                ),
+            )
+            raise self._record_node_resolution_failure(safe_exc) from exc
+
+        self._last_node_error = None
+        self._node_retry_after = 0.0
+        if selection.source == "passthrough":
+            self._node_source = None
+            self._node_fallback = False
+            self._node_version = None
+        elif selection.source == "configured":
+            self._node_source = "configured"
+            self._node_fallback = False
+            self._node_version = selection.version
+        else:
+            self._node_source = "host_fallback"
+            self._node_fallback = True
+            self._node_version = selection.version
+            logger.warning(
+                "Configured Node.js executable missing; falling back to trusted host Node.js v%s",
+                selection.version,
+            )
+        return selection.path
+
     async def _spawn_and_handshake_locked(self) -> None:
         await self._disconnect_locked()
+        self._stderr_lines.clear()
         env = dict(os.environ)
         if self._env is not None:
             env.update(self._env)
 
-        logger.info("Starting upstream stdio MCP process: %s", self.command)
+        spawn_command = await self._resolve_spawn_command_locked()
+
+        logger.info("Starting upstream stdio MCP process: %s", spawn_command)
         try:
             process = await asyncio.create_subprocess_exec(
-                self.command,
+                spawn_command,
                 *self.args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -438,11 +562,12 @@ class StdioMcpSupervisor:
                 env=env,
             )
         except OSError as exc:
-            msg = f"Failed to spawn upstream MCP process: {exc}"
-            self._record_error(code=-32000, message=msg)
-            raise UpstreamDisconnectedError(-32000, msg) from exc
+            logger.error("Failed to spawn upstream MCP process (%s): %s", type(exc).__name__, exc)
+            safe_reason = os.strerror(exc.errno) if exc.errno else type(exc).__name__
+            safe_msg = f"Failed to spawn upstream MCP process: {safe_reason}"
+            self._record_error(code=-32000, message=safe_msg, kind="spawn_failed")
+            raise UpstreamDisconnectedError(-32000, safe_msg) from exc
 
-        self._stderr_lines.clear()
         self._process = process
         self._stderr_task = asyncio.create_task(self._drain_stderr(process))
 
@@ -472,6 +597,11 @@ class StdioMcpSupervisor:
             if not isinstance(tools, list):
                 raise UpstreamError(-32603, "Upstream tools/list returned invalid payload")
             self._tools_cache = copy.deepcopy(tools)
+            if (
+                self._last_error is not None
+                and self._last_error.get("error_code") in _NODE_ERROR_CODES
+            ):
+                self._last_error = None
             logger.info("Upstream stdio MCP ready (%d tools)", len(self._tools_cache))
         except Exception:
             await self._disconnect_locked()
@@ -571,6 +701,13 @@ class StdioMcpSupervisor:
     async def _raise_timeout_locked(self, method: str, timeout: float) -> None:
         tail = self._stderr_tail(5)
         stderr_joined = "\n".join(tail)
+        if tail:
+            logger.warning(
+                "Upstream MCP request '%s' timed out after %.0fs; stderr tail: %s",
+                method,
+                timeout,
+                " | ".join(tail),
+            )
         await self._disconnect_locked()
         if self._is_workiq:
             auth_match = detect_workiq_auth_text(stderr_joined)
@@ -580,19 +717,28 @@ class StdioMcpSupervisor:
                 )
             if method == "tools/call":
                 remedy = workiq_reauth_remedy(self._workiq_account)
+                safe_remedy = workiq_reauth_remedy(None)
                 msg = (
                     f"Upstream MCP request '{method}' timed out after {timeout:.0f}s "
                     f"(WorkIQ may be waiting on interactive sign-in). {remedy}"
                 )
+                safe_msg = (
+                    f"Upstream MCP request '{method}' timed out after {timeout:.0f}s "
+                    "(WorkIQ may be waiting on interactive sign-in)."
+                )
                 self._record_error(
-                    code=-32001, message=msg, auth_required=False, remedy=remedy
+                    code=-32001,
+                    message=safe_msg,
+                    auth_required=False,
+                    remedy=safe_remedy,
+                    kind="upstream_timeout",
                 )
                 data: dict[str, Any] = {"auth_suspected": True, "remedy": remedy}
                 if tail:
                     data["stderr_tail"] = tail
                 raise UpstreamTimeoutError(-32001, msg, data=data)
         msg = f"Upstream MCP request '{method}' timed out after {timeout:.0f}s"
-        self._record_error(code=-32001, message=msg)
+        self._record_error(code=-32001, message=msg, kind="upstream_timeout")
         raise UpstreamTimeoutError(-32001, msg, data={"stderr_tail": tail} if tail else None)
 
     async def _raise_stdout_closed_locked(self) -> None:
@@ -600,17 +746,21 @@ class StdioMcpSupervisor:
         await asyncio.sleep(0.02)
         tail = self._stderr_tail(5)
         stderr_joined = "\n".join(tail)
+        if tail:
+            logger.error(
+                "Upstream MCP process closed stdout before responding; stderr tail: %s",
+                " | ".join(tail),
+            )
         await self._disconnect_locked()
         if self._is_workiq:
             auth_match = detect_workiq_auth_text(stderr_joined)
             if auth_match is not None:
                 raise self._build_workiq_auth_error(auth_match)
-        msg = "Upstream MCP process closed stdout before responding"
-        if tail:
-            msg = f"{msg} (stderr: {tail[-1]})"
-        self._record_error(code=-32000, message=msg)
+        safe_msg = "Upstream MCP process closed stdout before responding"
+        self._record_error(code=-32000, message=safe_msg, kind="upstream_disconnected")
+        rpc_msg = f"{safe_msg} (stderr: {tail[-1]})" if tail else safe_msg
         raise UpstreamDisconnectedError(
-            -32000, msg, data={"stderr_tail": tail} if tail else None
+            -32000, rpc_msg, data={"stderr_tail": tail} if tail else None
         )
 
     async def _raw_request_locked(
@@ -718,7 +868,12 @@ class StdioMcpSupervisor:
                     auth_match = detect_workiq_auth_text(err_msg)
                     if auth_match is not None:
                         raise self._build_workiq_auth_error(auth_match)
-                self._record_error(code=code, message=err_msg)
+                logger.warning("Upstream MCP returned JSON-RPC error %s: %s", code, err_msg[:400])
+                self._record_error(
+                    code=code,
+                    message="Upstream MCP returned an error.",
+                    kind="upstream_error",
+                )
                 raise UpstreamError(code, err_msg, err.get("data"))
 
             result = message.get("result")

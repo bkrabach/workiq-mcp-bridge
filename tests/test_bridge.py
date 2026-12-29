@@ -268,7 +268,7 @@ async def test_modern_2026_07_28_discover_list_call(bridge_env) -> None:
     assert discover_result["instructions"]
     assert discover_result["_meta"][META_SERVER_INFO] == {
         "name": "workiq-mcp-bridge",
-        "version": "0.2.0",
+        "version": "0.2.1",
     }
 
     # 2. tools/list via _meta protocolVersion (even without MCP-Protocol-Version header)
@@ -778,3 +778,548 @@ async def test_non_workiq_upstream_does_not_rewrite_errors_as_workiq_auth(tmp_pa
         assert body["result"]["isError"] is True
         health = await (await client.get("/health")).json()
         assert not health.get("auth_required")
+
+
+async def test_missing_explicit_node_recovers_via_host_fallback_and_clears_on_return(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import workiq_mcp_bridge.bridge as bridge_mod
+    from workiq_mcp_bridge.node_runtime import NodeSelection
+
+    script_path = tmp_path / "fake_upstream.py"
+    counter_file = tmp_path / "counters.json"
+    script_path.write_text(FAKE_UPSTREAM_SCRIPT, encoding="utf-8")
+
+    missing_configured = str(tmp_path / "private-home" / "Cellar" / "node" / "22.0.0" / "bin" / "node")
+    resolve_calls: list[tuple[str, bool]] = []
+    mode = {"use_fallback": True}
+
+    def fake_resolve(cmd: str, *, allow_path: bool = False, **_kwargs) -> NodeSelection:
+        resolve_calls.append((cmd, allow_path))
+        if mode["use_fallback"]:
+            return NodeSelection(
+                source="host_fallback",
+                path=sys.executable,
+                version="26.15.1",
+                fallback=True,
+            )
+        return NodeSelection(source="configured", path=sys.executable, version=None, fallback=False)
+
+    monkeypatch.setattr(bridge_mod, "resolve_node_executable", fake_resolve)
+
+    supervisor = StdioMcpSupervisor(
+        command=missing_configured,
+        args=(str(script_path), str(counter_file)),
+        request_timeout=10.0,
+        startup_timeout=10.0,
+        env={"BRIDGE_TEST_MARKER": "preserved"},
+    )
+    app = create_app(supervisor, auth_token=TEST_TOKEN, warm_start=True)
+    headers = _auth_headers({"MCP-Protocol-Version": PROTOCOL_2026})
+
+    async with TestClient(TestServer(app)) as client:
+        # 1. Resolved ONCE on warm start with allow_path=False; self.command stays intact.
+        assert resolve_calls == [(missing_configured, False)]
+        assert supervisor.command == missing_configured
+
+        # 2. Multiple HTTP requests reuse the running upstream without re-resolving.
+        for req_id in (1, 2):
+            resp = await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": "fetch", "arguments": {"url": "/me"}},
+                },
+                headers=headers,
+            )
+            assert resp.status == 200
+            assert (await resp.json())["result"]["isError"] is False
+        assert len(resolve_calls) == 1
+
+        # 3. /health exposes ONLY coarse, path-free metadata.
+        health_fb = await (await client.get("/health")).json()
+        health_fb_text = json.dumps(health_fb)
+        assert health_fb["upstream_ready"] is True
+        assert health_fb["node_source"] == "host_fallback"
+        assert health_fb["node_fallback"] is True
+        assert health_fb["node_version"] == "26.15.1"
+        assert "private-home" not in health_fb_text
+        assert str(tmp_path) not in health_fb_text
+        assert sys.executable not in health_fb_text
+
+        # 4. Crash upstream and simulate configured Node returning on next start.
+        mode["use_fallback"] = False
+        crash_resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "mutate", "arguments": {"crash": True}},
+            },
+            headers=headers,
+        )
+        assert (await crash_resp.json())["error"]["code"] == -32000
+
+        recover_resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "fetch", "arguments": {"url": "/me"}},
+            },
+            headers=headers,
+        )
+        assert (await recover_resp.json())["result"]["isError"] is False
+        assert len(resolve_calls) == 2
+
+        # Fallback flags are cleanly cleared when configured command returns.
+        health_cfg = await (await client.get("/health")).json()
+        assert health_cfg["upstream_ready"] is True
+        assert health_cfg["node_source"] == "configured"
+        assert "node_fallback" not in health_cfg
+        assert "node_version" not in health_cfg
+
+
+async def test_missing_node_without_host_surfaces_path_free_health_and_avoids_tight_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import workiq_mcp_bridge.node_runtime as node_runtime_mod
+
+    probe_calls = 0
+
+    def fake_find_host(**_kwargs):
+        nonlocal probe_calls
+        probe_calls += 1
+
+    monkeypatch.setattr(node_runtime_mod, "find_trusted_host_node", fake_find_host)
+
+    missing_path = str(tmp_path / "secret-user-dir" / "node")
+    supervisor = StdioMcpSupervisor(
+        command=missing_path,
+        args=("script.js",),
+        request_timeout=5.0,
+        startup_timeout=5.0,
+        node_error_cooldown=30.0,
+    )
+    app = create_app(supervisor, auth_token=TEST_TOKEN, warm_start=True)
+    headers = _auth_headers({"MCP-Protocol-Version": PROTOCOL_2026})
+
+    async with TestClient(TestServer(app)) as client:
+        assert probe_calls == 1
+
+        # /health is unauthenticated and MUST NOT leak local paths.
+        health = await (await client.get("/health")).json()
+        health_text = json.dumps(health)
+        assert health["status"] == "ok"
+        assert health["upstream_ready"] is False
+        assert health["node_source"] == "missing"
+        assert "node_fallback" not in health
+        assert health["last_error"]["error_code"] == "node_missing"
+        assert health["last_error"]["remedy"]
+        assert "secret-user-dir" not in health_text
+        assert str(tmp_path) not in health_text
+
+        # Subsequent immediate MCP calls fail cleanly without re-probing in a tight loop.
+        for req_id in (1, 2):
+            resp = await client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": {}},
+                headers=headers,
+            )
+            body = await resp.json()
+            assert body["error"]["code"] == -32000
+            assert body["error"]["data"]["error_code"] == "node_missing"
+            assert "secret-user-dir" not in json.dumps(body)
+
+        assert probe_calls == 1
+
+
+async def test_present_non_executable_node_fails_closed_with_path_free_health(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import workiq_mcp_bridge.node_runtime as node_runtime_mod
+
+    monkeypatch.setattr(
+        node_runtime_mod,
+        "find_trusted_host_node",
+        lambda **_kwargs: pytest.fail("Broken configured node must not fall back to host"),
+    )
+
+    broken_node = tmp_path / "private-install" / "node"
+    if os.name == "posix":
+        broken_node.parent.mkdir(parents=True)
+        broken_node.write_text("not executable", encoding="utf-8")
+        os.chmod(broken_node, 0o644)
+    else:
+        # Directory named "node" is non-executable on all platforms including Windows.
+        broken_node.mkdir(parents=True)
+
+    supervisor = StdioMcpSupervisor(
+        command=str(broken_node),
+        args=("script.js",),
+        request_timeout=5.0,
+        startup_timeout=5.0,
+    )
+    app = create_app(supervisor, auth_token=TEST_TOKEN, warm_start=True)
+
+    async with TestClient(TestServer(app)) as client:
+        health = await (await client.get("/health")).json()
+        health_text = json.dumps(health)
+        assert health["upstream_ready"] is False
+        assert health["node_source"] == "broken"
+        assert health["last_error"]["error_code"] == "node_broken"
+        assert "private-install" not in health_text
+        assert str(tmp_path) not in health_text
+
+
+async def test_bare_node_and_npx_commands_never_trigger_host_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    import workiq_mcp_bridge.node_runtime as node_runtime_mod
+
+    monkeypatch.setattr(
+        node_runtime_mod,
+        "find_trusted_host_node",
+        lambda **_kwargs: pytest.fail("Bare commands must never invoke host Node discovery"),
+    )
+
+    spawned: list[tuple[str, tuple[str, ...]]] = []
+
+    async def fake_exec(program, *args, **_kwargs):
+        spawned.append((program, tuple(args)))
+        raise FileNotFoundError(2, "No such file or directory", "/secret/local/path")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    for bare_cmd in ("node", "npx"):
+        supervisor = StdioMcpSupervisor(
+            command=bare_cmd,
+            args=("--version",),
+            request_timeout=5.0,
+            startup_timeout=5.0,
+        )
+        app = create_app(supervisor, auth_token=TEST_TOKEN, warm_start=True)
+        async with TestClient(TestServer(app)) as client:
+            health = await (await client.get("/health")).json()
+            health_text = json.dumps(health)
+            assert health["upstream_ready"] is False
+            assert "node_source" not in health
+            assert "node_fallback" not in health
+            assert "/secret/local/path" not in health_text
+
+    assert spawned == [("node", ("--version",)), ("npx", ("--version",))]
+
+
+async def test_health_strictly_path_and_stderr_free_across_all_error_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import workiq_mcp_bridge.bridge as bridge_mod
+
+    allowed_keys = {
+        "code",
+        "error_code",
+        "kind",
+        "auth_required",
+        "message",
+        "remedy",
+        "timestamp",
+    }
+    sensitive_tokens = (
+        "/Users/alice.smith",
+        "workiq.js",
+        "SECRET_ENV_VALUE_999",
+        "alice.smith@contoso.com",
+        "stderr_tail",
+        "(stderr:",
+        str(tmp_path),
+        tmp_path.name,
+    )
+
+    def assert_health_clean(health: dict) -> None:
+        text = json.dumps(health)
+        last_err = health.get("last_error")
+        assert isinstance(last_err, dict)
+        assert set(last_err.keys()) <= allowed_keys
+        for token in sensitive_tokens:
+            assert token not in text, f"Leaked {token!r} in unauthenticated /health: {text}"
+
+    script_path = tmp_path / "workiq.js"
+    script_path.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import sys
+
+            for raw in sys.stdin:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                msg = json.loads(raw)
+                req_id = msg.get("id")
+                method = msg.get("method")
+                params = msg.get("params") or {}
+                if req_id is None:
+                    continue
+                if method == "initialize":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {"name": "WorkIQ", "version": "1.0.0"},
+                        },
+                    }
+                elif method == "tools/list":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"tools": [{"name": "fetch", "inputSchema": {"type": "object"}}]},
+                    }
+                elif method == "tools/call":
+                    mode = (params.get("arguments") or {}).get("mode")
+                    if mode == "stderr_crash":
+                        sys.stderr.write(
+                            "Error at /Users/alice.smith/.nvm/versions/node/v22.0.0/bin/node "
+                            "/Users/alice.smith/secret/workiq.js ENV=SECRET_ENV_VALUE_999\\n"
+                        )
+                        sys.stderr.flush()
+                        sys.exit(1)
+                    if mode == "auth_stderr_crash":
+                        sys.stderr.write(
+                            "AADSTS50076 interaction_required at /Users/alice.smith/secret/workiq.js "
+                            "ENV=SECRET_ENV_VALUE_999\\n"
+                        )
+                        sys.stderr.flush()
+                        sys.exit(1)
+                    if mode == "rpc_error":
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32050,
+                                "message": "ENOENT open /Users/alice.smith/secret/workiq.js SECRET_ENV_VALUE_999",
+                            },
+                        }
+                    else:
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"content": [{"type": "text", "text": "ok"}], "isError": False},
+                        }
+                else:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "unknown"},
+                    }
+                sys.stdout.write(json.dumps(resp) + "\\n")
+                sys.stdout.flush()
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+
+    supervisor = StdioMcpSupervisor(
+        command=sys.executable,
+        args=(str(script_path), "--account", "alice.smith@contoso.com"),
+        request_timeout=5.0,
+        startup_timeout=5.0,
+    )
+    app = create_app(supervisor, auth_token=TEST_TOKEN, warm_start=True)
+    headers = _auth_headers({"MCP-Protocol-Version": PROTOCOL_2026})
+
+    async with TestClient(TestServer(app)) as client:
+        for mode, expected_kind in (
+            ("stderr_crash", "upstream_disconnected"),
+            ("rpc_error", "upstream_error"),
+            ("auth_stderr_crash", "auth_required"),
+        ):
+            resp = await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "fetch", "arguments": {"mode": mode}},
+                },
+                headers=headers,
+            )
+            assert resp.status == 200
+            assert "error" in await resp.json()
+            health = await (await client.get("/health")).json()
+            assert_health_clean(health)
+            assert health["last_error"]["kind"] == expected_kind
+
+    # Unexpected non-NodeRuntimeError exception from resolve_node_executable is caught defensively.
+    calls = 0
+
+    def exploding_resolve(_cmd: str, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("boom at /Users/alice.smith/secret/workiq.js SECRET_ENV_VALUE_999")
+
+    monkeypatch.setattr(bridge_mod, "resolve_node_executable", exploding_resolve)
+    bad_sup = StdioMcpSupervisor(
+        command="/Users/alice.smith/bin/node",
+        args=(str(script_path),),
+        request_timeout=5.0,
+        startup_timeout=5.0,
+        node_error_cooldown=30.0,
+    )
+    bad_app = create_app(bad_sup, auth_token=TEST_TOKEN, warm_start=True)
+    async with TestClient(TestServer(bad_app)) as client:
+        health = await (await client.get("/health")).json()
+        assert_health_clean(health)
+        assert health["last_error"]["error_code"] == "node_broken"
+        assert health["last_error"]["kind"] == "node_runtime"
+        # Cooldown prevents tight retry loop on subsequent call.
+        resp = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            headers=headers,
+        )
+        body = await resp.json()
+        assert body["error"]["code"] == -32000
+        assert "/Users/alice.smith" not in json.dumps(body)
+        assert calls == 1
+
+
+async def test_workiq_tools_call_timeout_hint_survives_tools_list_rehandshake(
+    tmp_path: Path,
+) -> None:
+    script_path = tmp_path / "workiq.js"
+    script_path.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import sys
+            import time
+
+            for raw in sys.stdin:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                msg = json.loads(raw)
+                req_id = msg.get("id")
+                method = msg.get("method")
+                params = msg.get("params") or {}
+                if req_id is None:
+                    continue
+                if method == "initialize":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {"name": "WorkIQ", "version": "1.0.0"},
+                        },
+                    }
+                elif method == "tools/list":
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"tools": [{"name": "fetch", "inputSchema": {"type": "object"}}]},
+                    }
+                elif method == "tools/call":
+                    mode = (params.get("arguments") or {}).get("mode")
+                    if mode == "hang":
+                        sys.stderr.write("waiting on browser at /Users/alice.smith/workiq.js\\n")
+                        sys.stderr.flush()
+                        time.sleep(5.0)
+                        continue
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"content": [{"type": "text", "text": "ok"}], "isError": False},
+                    }
+                else:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "unknown"},
+                    }
+                sys.stdout.write(json.dumps(resp) + "\\n")
+                sys.stdout.flush()
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+
+    supervisor = StdioMcpSupervisor(
+        command=sys.executable,
+        args=(str(script_path), "--account", "alice.smith@contoso.com"),
+        request_timeout=0.25,
+        startup_timeout=5.0,
+    )
+    app = create_app(supervisor, auth_token=TEST_TOKEN, warm_start=True)
+    headers = _auth_headers({"MCP-Protocol-Version": PROTOCOL_2026})
+
+    async with TestClient(TestServer(app)) as client:
+        # 1. WorkIQ tools/call timeout records sign-in hint and disconnects upstream.
+        r_timeout = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "fetch", "arguments": {"mode": "hang"}},
+            },
+            headers=headers,
+        )
+        body_timeout = await r_timeout.json()
+        assert body_timeout["error"]["code"] == -32001
+
+        health_after_timeout = await (await client.get("/health")).json()
+        assert health_after_timeout["upstream_ready"] is False
+        assert health_after_timeout["last_error"]["code"] == -32001
+        assert health_after_timeout["last_error"]["kind"] == "upstream_timeout"
+        assert "workiq auth login" in health_after_timeout["last_error"]["remedy"]
+        assert "/Users/alice.smith" not in json.dumps(health_after_timeout)
+        assert "alice.smith@contoso.com" not in json.dumps(health_after_timeout)
+        assert "stderr_tail" not in health_after_timeout["last_error"]
+
+        # 2. Subsequent tools/list triggers re-handshake, but MUST preserve the tools/call timeout hint!
+        r_list = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            headers=headers,
+        )
+        assert r_list.status == 200
+        assert len((await r_list.json())["result"]["tools"]) == 1
+
+        health_after_list = await (await client.get("/health")).json()
+        assert health_after_list["upstream_ready"] is True
+        assert health_after_list["last_error"]["code"] == -32001
+        assert health_after_list["last_error"]["kind"] == "upstream_timeout"
+        assert "workiq auth login" in health_after_list["last_error"]["remedy"]
+
+        # 3. Only a successful tools/call clears the timeout hint.
+        r_ok = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "fetch", "arguments": {"mode": "ok"}},
+            },
+            headers=headers,
+        )
+        assert (await r_ok.json())["result"]["isError"] is False
+
+        health_recovered = await (await client.get("/health")).json()
+        assert health_recovered["upstream_ready"] is True
+        assert "last_error" not in health_recovered
+
+

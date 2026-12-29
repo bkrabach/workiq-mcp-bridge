@@ -20,6 +20,17 @@ from workiq_mcp_bridge.bridge import (
     UpstreamTimeoutError,
     decode_mcp_header_value,
 )
+from workiq_mcp_bridge.node_runtime import (
+    MIN_NODE_MAJOR,
+    NodeProbeResult,
+    NodeRuntimeError,
+    NodeSelection,
+    find_trusted_host_node,
+    is_explicit_node_path,
+    is_trusted_node_path,
+    parse_node_version,
+    resolve_node_executable,
+)
 from workiq_mcp_bridge.server import (
     create_app,
     ensure_loopback_host,
@@ -28,6 +39,8 @@ from workiq_mcp_bridge.server import (
     run_server,
 )
 
+__version__ = SERVER_VERSION
+
 __all__ = [
     "AUTH_REQUIRED_CODE",
     "DEFAULT_CACHE_SCOPE",
@@ -35,21 +48,31 @@ __all__ = [
     "DEFAULT_UPSTREAM_ARGS",
     "DEFAULT_UPSTREAM_COMMAND",
     "LEGACY_PROTOCOL_VERSIONS",
-    "McpHttpBridge",
+    "MIN_NODE_MAJOR",
     "PROTOCOL_2026",
     "ROUTING_HEADER_MISMATCH_CODE",
     "SERVER_NAME",
     "SERVER_VERSION",
     "SUPPORTED_PROTOCOL_VERSIONS",
+    "McpHttpBridge",
+    "NodeProbeResult",
+    "NodeRuntimeError",
+    "NodeSelection",
     "StdioMcpSupervisor",
     "UpstreamAuthRequiredError",
     "UpstreamDisconnectedError",
     "UpstreamError",
     "UpstreamTimeoutError",
+    "__version__",
     "create_app",
     "decode_mcp_header_value",
     "ensure_loopback_host",
+    "find_trusted_host_node",
     "generate_token_file",
+    "is_explicit_node_path",
+    "is_trusted_node_path",
     "load_token_file",
+    "parse_node_version",
+    "resolve_node_executable",
     "run_server",
 ]
