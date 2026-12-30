@@ -26,7 +26,11 @@ from workiq_mcp_bridge.bridge import (
     decode_mcp_header_value,
 )
 from workiq_mcp_bridge.cli import main as cli_main
-from workiq_mcp_bridge.server import create_app, ensure_loopback_host, generate_token_file
+from workiq_mcp_bridge.server import (
+    create_app,
+    ensure_loopback_host,
+    generate_token_file,
+)
 
 TEST_TOKEN = "0123456789abcdef" * 4
 
@@ -181,7 +185,7 @@ def test_loopback_host_guard() -> None:
 
 def test_decode_mcp_header_value() -> None:
     assert decode_mcp_header_value("fetch") == "fetch"
-    encoded = base64.b64encode("fetch".encode("utf-8")).decode("ascii")
+    encoded = base64.b64encode(b"fetch").decode("ascii")
     assert decode_mcp_header_value(f"=?base64?{encoded}?=") == "fetch"
     assert decode_mcp_header_value(f"=?utf-8?b?{encoded}?=") == "fetch"
     with pytest.raises(ValueError):
@@ -268,7 +272,7 @@ async def test_modern_2026_07_28_discover_list_call(bridge_env) -> None:
     assert discover_result["instructions"]
     assert discover_result["_meta"][META_SERVER_INFO] == {
         "name": "workiq-mcp-bridge",
-        "version": "0.2.2",
+        "version": "0.2.3",
     }
 
     # 2. tools/list via _meta protocolVersion (even without MCP-Protocol-Version header)
